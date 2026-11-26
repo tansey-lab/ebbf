@@ -1,108 +1,51 @@
-<h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/nf-core-ebbf_logo_dark.png">
-    <img alt="nf-core/ebbf" src="docs/images/nf-core-ebbf_logo_light.png">
-  </picture>
-</h1>
+# EBB&Flow Nextflow pipeline
 
-[![Open in GitHub Codespaces](https://img.shields.io/badge/Open_In_GitHub_Codespaces-black?labelColor=grey&logo=github)](https://github.com/codespaces/new/nf-core/ebbf)
-[![GitHub Actions CI Status](https://github.com/nf-core/ebbf/actions/workflows/nf-test.yml/badge.svg)](https://github.com/nf-core/ebbf/actions/workflows/nf-test.yml)
-[![GitHub Actions Linting Status](https://github.com/nf-core/ebbf/actions/workflows/linting.yml/badge.svg)](https://github.com/nf-core/ebbf/actions/workflows/linting.yml)[![AWS CI](https://img.shields.io/badge/CI%20tests-full%20size-FF9900?labelColor=000000&logo=Amazon%20AWS)](https://nf-co.re/ebbf/results)[![Cite with Zenodo](http://img.shields.io/badge/DOI-10.5281/zenodo.XXXXXXX-1073c8?labelColor=000000)](https://doi.org/10.5281/zenodo.XXXXXXX)
-[![nf-test](https://img.shields.io/badge/unit_tests-nf--test-337ab7.svg)](https://www.nf-test.com)
+This pipeline runs [EBB&Flow](../README.md) transcript-to-cell assignment on every sample in a samplesheet. For each sample it runs these steps.
 
-[![Nextflow](https://img.shields.io/badge/version-%E2%89%A525.04.0-green?style=flat&logo=nextflow&logoColor=white&color=%230DC09D&link=https%3A%2F%2Fnextflow.io)](https://www.nextflow.io/)
-[![nf-core template version](https://img.shields.io/badge/nf--core_template-3.5.2-green?style=flat&logo=nfcore&logoColor=white&color=%2324B064&link=https%3A%2F%2Fnf-co.re)](https://github.com/nf-core/tools/releases/tag/3.5.2)
-[![run with conda](http://img.shields.io/badge/run%20with-conda-3EB049?labelColor=000000&logo=anaconda)](https://docs.conda.io/en/latest/)
-[![run with docker](https://img.shields.io/badge/run%20with-docker-0db7ed?labelColor=000000&logo=docker)](https://www.docker.com/)
-[![run with singularity](https://img.shields.io/badge/run%20with-singularity-1d355c.svg?labelColor=000000)](https://sylabs.io/docs/)
-[![Launch on Seqera Platform](https://img.shields.io/badge/Launch%20%F0%9F%9A%80-Seqera%20Platform-%234256e7)](https://cloud.seqera.io/launch?pipeline=https://github.com/nf-core/ebbf)
+1. **Preprocess** (`ebbf-preprocess`). Fits an ellipse to each nucleus, counts its genes and tiles the tissue with boxes.
+2. **Train** (`ebbf-train`). Trains a model on the sample's own nuclei. Skipped when the sample comes with weights.
+3. **Infer** (`ebbf-infer`). Carries every transcript along the learned flow, split over `--n_infer_workers` parallel GPU tasks.
+4. **Post-process** (`ebbf-postprocess prepare`, `map` and `merge`). Drops noise, clusters final positions, maps clusters onto nuclei and writes the transcript table and the cell-by-gene matrix. The mapping is split over `--n_postprocess_workers` tasks.
+5. **Boundaries** (`ebbf-build-boundaries`). Draws a polygon around each cluster of transcripts.
+6. **Reporting** (`ebbf-reporting`). Writes HTML reports and boundary PDFs comparing EBB&Flow with the platform segmentation. Turn off with `--reporting false`.
 
-[![Get help on Slack](http://img.shields.io/badge/slack-nf--core%20%23ebbf-4A154B?labelColor=000000&logo=slack)](https://nfcore.slack.com/channels/ebbf)[![Follow on Bluesky](https://img.shields.io/badge/bluesky-%40nf__core-1185fe?labelColor=000000&logo=bluesky)](https://bsky.app/profile/nf-co.re)[![Follow on Mastodon](https://img.shields.io/badge/mastodon-nf__core-6364ff?labelColor=FFFFFF&logo=mastodon)](https://mstdn.science/@nf_core)[![Watch on YouTube](http://img.shields.io/badge/youtube-nf--core-FF0000?labelColor=000000&logo=youtube)](https://www.youtube.com/c/nf-core)
+## Quick start
 
-## Introduction
-
-**nf-core/ebbf** is a bioinformatics pipeline that ...
-
-<!-- TODO nf-core:
-   Complete this sentence with a 2-3 sentence summary of what types of data the pipeline ingests, a brief overview of the
-   major pipeline sections and the types of output it produces. You're giving an overview to someone new
-   to nf-core here, in 15-20 seconds. For an example, see https://github.com/nf-core/rnaseq/blob/master/README.md#introduction
--->
-
-<!-- TODO nf-core: Include a figure that guides the user through the major workflow steps. Many nf-core
-     workflows use the "tube map" design for that. See https://nf-co.re/docs/guidelines/graphic_design/workflow_diagrams#examples for examples.   -->
-<!-- TODO nf-core: Fill in short bullet-pointed list of the default steps in the pipeline -->2. Present QC for raw reads ([`MultiQC`](http://multiqc.info/))
-
-## Usage
-
-> [!NOTE]
-> If you are new to Nextflow and nf-core, please refer to [this page](https://nf-co.re/docs/usage/installation) on how to set-up Nextflow. Make sure to [test your setup](https://nf-co.re/docs/usage/introduction#how-to-run-a-pipeline) with `-profile test` before running the workflow on actual data.
-
-<!-- TODO nf-core: Describe the minimum required steps to execute the pipeline, e.g. how to prepare samplesheets.
-     Explain what rows and columns represent. For instance (please edit as appropriate):
-
-First, prepare a samplesheet with your input data that looks as follows:
-
-`samplesheet.csv`:
+The pipeline needs [Nextflow](https://www.nextflow.io/) 25.04 or later and one of Docker, Singularity, Apptainer, Podman or conda. Write a samplesheet with one row per sample. Each `zarr_dir` is a Xenium Ranger output directory or a SpatialData zarr, as described under [Input data](../README.md#input-data).
 
 ```csv
-sample,fastq_1,fastq_2
-CONTROL_REP1,AEG588A1_S1_L002_R1_001.fastq.gz,AEG588A1_S1_L002_R2_001.fastq.gz
+sample,zarr_dir
+lung_1,/data/xenium/lung_1
+lung_2,/data/spatialdata/lung_2.zarr
 ```
 
-Each row represents a fastq file (single-end) or a pair of fastq files (paired end).
-
--->
-
-Now, you can run the pipeline using:
-
-<!-- TODO nf-core: update the following command to include all required parameters for a minimal example -->
+Then run the pipeline from a clone of the repository.
 
 ```bash
-nextflow run nf-core/ebbf \
-   -profile <docker/singularity/.../institute> \
-   --input samplesheet.csv \
-   --outdir <OUTDIR>
+git clone https://github.com/tansey-lab/ebbf.git
+nextflow run ebbf/nextflow/main.nf \
+    --input samplesheet.csv \
+    --outdir results \
+    -profile docker
 ```
 
-> [!WARNING]
-> Please provide pipeline parameters via the CLI or Nextflow `-params-file` option. Custom config files including those provided by the `-c` Nextflow option can be used to provide any configuration _**except for parameters**_; see [docs](https://nf-co.re/docs/usage/getting_started/configuration#custom-configuration-files).
+Add `test` to the profile, as in `-profile test,docker`, for a one-epoch run that checks the setup end to end.
 
-For more details and further functionality, please refer to the [usage documentation](https://nf-co.re/ebbf/usage) and the [parameter documentation](https://nf-co.re/ebbf/parameters).
+## Documentation
 
-## Pipeline output
+- [Usage](docs/usage.md) covers the samplesheet, profiles, reusing finished steps, resuming, parallelism, the training parameters and running on a cluster.
+- [Output](docs/output.md) describes every file the pipeline writes.
 
-To see the results of an example test run with a full size dataset refer to the [results](https://nf-co.re/ebbf/results) tab on the nf-core website pipeline page.
-For more details about the output files and reports, please refer to the
-[output documentation](https://nf-co.re/ebbf/output).
+Run `nextflow run ebbf/nextflow/main.nf --help` for the parameters checked by the pipeline schema.
 
 ## Credits
 
-nf-core/ebbf was originally written by Christopher Tosh.
+The pipeline was written by Jeffrey F. Quinn and Christopher Tosh in the Tansey Lab at Memorial Sloan Kettering Cancer Center. It was built from the [nf-core](https://nf-co.re/) template.
 
-We thank the following people for their extensive assistance in the development of this pipeline:
+## Citation
 
-<!-- TODO nf-core: If applicable, make list of people who have also contributed -->
+If you use EBB&Flow, please cite the preprint.
 
-## Contributions and Support
+> Tosh C, Quinn JF, Data Science TeamLab, Tansey W. Flow matching-based transcript assignment with EBB&Flow. bioRxiv (2026).
 
-If you would like to contribute to this pipeline, please see the [contributing guidelines](.github/CONTRIBUTING.md).
-
-For further information or help, don't hesitate to get in touch on the [Slack `#ebbf` channel](https://nfcore.slack.com/channels/ebbf) (you can join with [this invite](https://nf-co.re/join/slack)).
-
-## Citations
-
-<!-- TODO nf-core: Add citation for pipeline after first release. Uncomment lines below and update Zenodo doi and badge at the top of this file. -->
-<!-- If you use nf-core/ebbf for your analysis, please cite it using the following doi: [10.5281/zenodo.XXXXXX](https://doi.org/10.5281/zenodo.XXXXXX) -->
-
-<!-- TODO nf-core: Add bibliography of tools and data used in your pipeline -->
-
-An extensive list of references for the tools used by the pipeline can be found in the [`CITATIONS.md`](CITATIONS.md) file.
-
-You can cite the `nf-core` publication as follows:
-
-> **The nf-core framework for community-curated bioinformatics pipelines.**
->
-> Philip Ewels, Alexander Peltzer, Sven Fillinger, Harshil Patel, Johannes Alneberg, Andreas Wilm, Maxime Ulysse Garcia, Paolo Di Tommaso & Sven Nahnsen.
->
-> _Nat Biotechnol._ 2020 Feb 13. doi: [10.1038/s41587-020-0439-x](https://dx.doi.org/10.1038/s41587-020-0439-x).
+[`CITATIONS.md`](CITATIONS.md) lists the tools the pipeline relies on.

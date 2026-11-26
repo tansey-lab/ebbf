@@ -1,241 +1,173 @@
-## EBB&Flow
+# EBB&Flow
 
-**Empirical Bayes Bootstrapping & Flow Matching** for spatial transcriptomics transcript-to-cell assignment.
+**Empirical Bayes bootstrapping and flow matching** for transcript-to-cell assignment in imaging-based spatial transcriptomics.
 
-EBB&Flow uses flow matching to assign transcripts to cells in spatial transcriptomics data (e.g., Xenium, CosMx, MERFISH).
+Segmentations of imaging-based spatial transcriptomics merge neighboring cells, miss cells without a detectable nucleus and let transcripts bleed from one cell into the next. EBB&Flow uses the transcripts inside detected nuclei as supervision, with no manual labels, and learns a flow over whole patches of transcripts and their genes. Following that flow moves each transcript toward the cell it came from. Transcripts that converge on a nucleus join that cell, transcripts that converge elsewhere form de novo cells, and transcripts the model marks as noise stay unassigned.
+
+EBB&Flow reads Xenium Ranger output or a SpatialData zarr, so it runs on Xenium, CosMx, MERFISH and other platforms once their data are written as SpatialData with the columns listed under [Input data](#input-data).
+
+<!-- TODO: link the project page and its documentation once the site is public -->
 
 ## Installation
 
 ```bash
-pip install -e .
+pip install git+https://github.com/tansey-lab/ebbf.git
 ```
 
-## Pipeline Overview
+EBB&Flow needs Python 3.12 or later. Training and inference require a GPU in practice. `ebbf-train` uses every visible CUDA device, with distributed data-parallel training when there is more than one. `ebbf-infer` uses CUDA, then Apple MPS, then the CPU, unless `infer.device` in the config names one.
 
-```
-Xenium Data  →  Preprocess  →  Train  →  Infer  →  Post-process  →  Assignments
-```
+## Quick start
 
-### Supported Input Formats
-
-EBB&Flow supports two input formats for Xenium spatial transcriptomics data:
-
-#### 1. Xenium Ranger Output Directory
-
-Direct output from the 10x Genomics Xenium instrument:
-
-```
-xenium_output/
-├── transcripts.parquet           # Transcript locations
-├── nucleus_boundaries.parquet    # Nucleus polygons (required)
-├── cell_boundaries.parquet       # Cell polygons (optional)
-└── ...
-```
-
-**Required columns in `transcripts.parquet`:**
-| Column | Type | Description |
-|--------|------|-------------|
-| `x_location` | float | X coordinate |
-| `y_location` | float | Y coordinate |
-| `feature_name` | string | Gene/feature name |
-| `cell_id` | string | Cell ID (can be "UNASSIGNED") |
-| `overlaps_nucleus` | int | 1 if transcript overlaps a nucleus |
-| `is_gene` | bool | True for gene transcripts |
-
-**Required columns in `nucleus_boundaries.parquet` / `cell_boundaries.parquet`:**
-| Column | Type | Description |
-|--------|------|-------------|
-| `cell_id` | string | Cell ID |
-| `vertex_x` | float | X coordinate of polygon vertex |
-| `vertex_y` | float | Y coordinate of polygon vertex |
-
-#### 2. SpatialData Zarr Directory
-
-A [SpatialData](https://spatialdata.scverse.org/) zarr directory (e.g., converted via `spatialdata-io`):
-
-```
-my_data.zarr/
-├── points/
-│   └── transcripts/
-│       └── points.parquet        # Transcript locations
-├── shapes/
-│   ├── nucleus_boundaries/
-│   │   └── shapes.parquet        # Nucleus polygons (required)
-│   └── cell_boundaries/
-│       └── shapes.parquet        # Cell polygons (optional)
-└── ...
-```
-
-**Required columns in `points.parquet`:**
-| Column | Type | Description |
-|--------|------|-------------|
-| `x` | float | X coordinate |
-| `y` | float | Y coordinate |
-| `feature_name` | string | Gene/feature name |
-| `cell_id` | string | Cell ID (can be "UNASSIGNED") |
-| `overlaps_nucleus` | int | 1 if transcript overlaps a nucleus |
-| `is_gene` | bool | True for gene transcripts |
-
-**Required columns in `shapes.parquet`:**
-| Column | Type | Description |
-|--------|------|-------------|
-| `geometry` | Polygon | Shapely polygon geometry |
-| (index) | string | Cell ID matching `cell_id` in transcripts |
-
-> **Note:** The input format is automatically detected based on directory structure.
-
-### Output
-
-The final output is a parquet file with transcript assignments:
-
-| Column                 | Description                        |
-| ---------------------- | ---------------------------------- |
-| `transcript_id`        | Original transcript ID             |
-| `feature_name`         | Gene/feature name                  |
-| `cell_id`              | Original cell assignment           |
-| `x`, `y`               | Flow-adjusted position             |
-| `centroid_distance`    | Distance to assigned cell centroid |
-| `mahalanobis_distance` | Mahalanobis distance to cell       |
-| `ef_cluster_id`        | EBB&Flow cluster assignment        |
-
-## Usage
-
-### 1. Preprocess
-
-Convert a SpatialData zarr directory into the preprocessed format:
+A model is trained on each sample, with the sample's own nuclei as supervision. These four commands take one sample from the platform's output to a cell-by-gene matrix.
 
 ```bash
+# 1. Fit an ellipse to each nucleus, count its genes and tile the tissue
 ebbf-preprocess \
-    --zarr_dir /path/to/data.zarr \
-    --output /path/to/output/stdata.npz \
-    --box_width 400 \
-    --max_dist 40
-```
+    --zarr_dir sample.zarr \
+    --output work/stdata.npz \
+    --transcripts_output work/transcripts.parquet
 
-**Arguments:**
+# 2. Train. Every setting has a default except a name for the run
+printf 'experiment_name: my_sample\n' > config.yaml
+ebbf-train --config config.yaml --dataset work/stdata.npz --output_dir work/model
 
-- `--zarr_dir`: Path to SpatialData zarr directory
-- `--output`: Output path for preprocessed `.npz` file
-- `--box_width`: Spatial box width for sampling (default: 400)
-- `--max_dist`: Maximum distance for histogram binning (default: 40)
-
-### 2. Train
-
-Train the flow matching model:
-
-```bash
-ebbf-train --config configs/example.yaml --dataset /path/to/output/stdata.npz
-```
-
-### 3. Infer
-
-Run inference to assign transcripts:
-
-```bash
+# 3. Carry every transcript along the learned flow
 ebbf-infer \
-    --config /path/to/config.yaml \
-    --weights /path/to/chkpoint.pt \
-    --dataset /path/to/stdata.npz \
-    --zarr_dir /path/to/spatialdata.zarr \
-    --n_workers 4 \
-    --worker_id 0
-```
+    --config work/model/config.yaml \
+    --weights work/model/chkpoint.pt \
+    --dataset work/stdata.npz \
+    --zarr_dir sample.zarr \
+    --n_workers 1 --worker_id 0 \
+    --output_dir work/infer
 
-For parallel processing, run multiple workers with different `--worker_id` values.
-
-### 4. Post-process
-
-Aggregate and finalize assignments:
-
-```bash
-ebbf-postprocess \
-    inference_output/*.parquet \
-    --dataset /path/to/stdata.npz \
+# 4. Drop noise, cluster final positions and map clusters onto nuclei
+ebbf-postprocess full work/infer/part-*.parquet \
+    --dataset work/stdata.npz \
+    --original_transcripts work/transcripts.parquet \
     --output ef.parquet \
-    --anndata_output ef.h5ad \
-    --cluster_distance 1.5 \
-    --original_transcripts /path/to/transcripts.parquet
+    --anndata_output ef.h5ad
 ```
 
-**Optional: Generate boundary comparison visualizations:**
+Every command prints its options with `--help`.
+
+- **Preprocess.** `--transcripts_output` defaults to `transcripts.parquet` in the current directory. Diagnostic plots and a summary report go to `plots/` beside `--output`. By default the tissue is found by DBSCAN on nucleus centroids. Pass `--shapefile` with a shapefile, GeoJSON or GeoParquet of tissue polygons to use your own.
+- **Train.** Writes `chkpoint.pt` every epoch and `config.yaml`, the full configuration with defaults filled in. `--resume_from` continues from a checkpoint. Metrics go to Weights & Biases unless `train.wandb_enabled` is false, and the run is logged offline when `WANDB_API_KEY` is unset.
+- **Infer.** Use the `config.yaml` that training wrote, since the model settings must match the weights. The tiling boxes are split into `--n_workers` shards and each run writes `part-<worker_id>.parquet`. Run one process per worker ID to spread a large sample over several GPUs. A run whose output already exists exits unless `--overwrite` is passed.
+- **Post-process.** `full` runs on one machine. The `prepare`, `map` and `merge` subcommands split the same work so the mapping can run in parallel, which is how the Nextflow pipeline runs it.
+
+Two optional commands follow. `ebbf-build-boundaries` writes a GeoParquet polygon around each cluster of transcripts, and `ebbf-reporting` writes HTML reports and boundary PDFs comparing EBB&Flow with the platform segmentation.
 
 ```bash
-ebbf-postprocess \
-    inference_output/*.parquet \
-    --dataset /path/to/stdata.npz \
-    --original_transcripts /path/to/transcripts.parquet \
-    --visualize \
-    --xenium_dir /path/to/xenium_output \
-    --viz_output_dir /path/to/viz_output \
-    --viz_patch_size 500
+ebbf-build-boundaries --ef_tx ef.parquet --original_transcripts work/transcripts.parquet \
+    --output cell_boundaries_ebbf.parquet
+ebbf-reporting ef.h5ad --xenium_dir sample.zarr --ebbf_boundaries cell_boundaries_ebbf.parquet \
+    --stdata work/stdata.npz --output_dir reports
 ```
 
-This generates:
+## Input data
 
-- `boundaries_patch_XXX.pdf` - Full tissue visualization split into patches
-- `boundaries_zoom_*.pdf` - Zoomed views of center regions
-- `cell_boundaries_ebbf.parquet` - GeoParquet of EBBF cell polygons (default Xenium boundaries are loaded from `--xenium_dir` at report time and combined in-memory for comparison plots)
+Commands that read platform data take a directory through `--zarr_dir`. The layout is detected automatically, or set with `--input_format xenium` or `--input_format spatialdata`. Coordinates are in microns. The platform's nuclear segmentation is required, and the cell segmentation is optional.
 
-The `--xenium_dir` argument accepts either Xenium Ranger output or SpatialData zarr directories.
+```
+xenium_output/                        sample.zarr/
+├── transcripts.parquet               ├── points/transcripts/points.parquet
+├── nucleus_boundaries.parquet        ├── shapes/nucleus_boundaries/shapes.parquet
+└── cell_boundaries.parquet           └── shapes/cell_boundaries/shapes.parquet
+```
+
+Xenium boundary files list polygon vertices in `cell_id`, `vertex_x` and `vertex_y`. SpatialData shapes hold a `geometry` column indexed by cell ID. The transcripts need these columns in either layout:
+
+| Column                                                        | Type    | Meaning                                               |
+| ------------------------------------------------------------- | ------- | ----------------------------------------------------- |
+| `transcript_id`                                               | integer | Unique ID for each transcript                         |
+| `x_location`, `y_location` (Xenium) or `x`, `y` (SpatialData) | float   | Position in microns                                   |
+| `feature_name`                                                | string  | Gene or control probe                                 |
+| `cell_id`                                                     | string  | Platform cell, or `UNASSIGNED`                        |
+| `overlaps_nucleus`                                            | integer | 1 if the transcript lies inside a platform nucleus    |
+| `is_gene`                                                     | boolean | True for gene transcripts. Control probes are ignored |
+
+## Outputs
+
+`ef.parquet` has one row per transcript. Its assigned cell is in `ef_cell_id`, which is `UNASSIGNED` for noise. `x_initial` and `y_initial` are the measured position and `x` and `y` are where the flow carried it. `cell_id` is the nucleus nearest the transcript's cluster, not the platform's assignment.
+
+`ef.h5ad` is a cell-by-gene AnnData object with one row per cell. Every nucleus has a row, including any that received no transcripts. `obs["cell_category"]` sorts the cells into three groups:
+
+| Category           | Rule                                                                                                                                                                                                  | Cell ID                 |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| `nucleus_anchored` | The cluster center is inside the nucleus's fitted ellipse, with Mahalanobis distance at most 1, and within `--cd_cutoff` (2 µm) of its centroid. All such clusters of one nucleus merge into one cell | The nucleus's `cell_id` |
+| `denovo`           | Any other cluster with at least `--min_tx_count` (50) transcripts                                                                                                                                     | `denovo_<cluster>`      |
+| `fragment`         | Any other cluster                                                                                                                                                                                     | `fragment_<cluster>`    |
+
+Nothing is filtered out of either file. Select cells by category after loading.
+
+```python
+import anndata as ad
+import polars as pl
+
+adata = ad.read_h5ad("ef.h5ad")
+cells = adata[adata.obs["cell_category"] != "fragment"]
+
+tx = pl.scan_parquet("ef.parquet")  # read lazily, it has a row per transcript
+assigned = tx.filter(pl.col("ef_cell_id") != "UNASSIGNED")
+```
 
 ## Nextflow pipeline
 
-The nf-core pipeline under `nextflow/` runs preprocess → train → infer → postprocess by default. To **reuse existing inference outputs** and start at postprocessing, pass **`--inference_results`** with a directory that contains `part-*.parquet` shards (same naming as the infer step: `part-0000.parquet`, `part-0001.parquet`, …).
-
-When `--inference_results` is set, training and inference are skipped; `model_weights`, `resume_training`, and `n_infer_workers` are not used.
-
-**Shard layout:**
-
-- **Multiple samples:** For each samplesheet row, shards must live under `<inference_results>/<sample_id>/part-*.parquet`, where `<sample_id>` matches the `sample` column in the CSV.
-- **Single sample:** If that path is empty, the pipeline falls back to a flat directory: `<inference_results>/part-*.parquet` (only when the samplesheet has one row).
-
-You still provide `--input` (samplesheet with `zarr_dir` per sample) and the usual preprocessing outputs (run preprocess, or use `--preprocess_dir` with `stdata.npz` and `transcripts.parquet`).
-
-Example:
+The pipeline in [`nextflow/`](nextflow/) runs all four steps for every sample in a samplesheet, fans inference and post-processing out over parallel tasks, builds cell boundaries and writes the reports. It needs Nextflow 25.04 or later and Docker, Singularity, Apptainer, Podman or conda.
 
 ```bash
-nextflow run nextflow/main.nf \
-  --input samplesheet.csv \
-  --outdir results \
-  --inference_results /path/to/inference_shards \
-  -profile docker
+git clone https://github.com/tansey-lab/ebbf.git
+printf 'sample,zarr_dir\nmy_sample,/path/to/sample.zarr\n' > samplesheet.csv
+nextflow run ebbf/nextflow/main.nf --input samplesheet.csv --outdir results -profile docker
 ```
 
-## Integration test (mouse ileum)
-
-To run the local integration test on the sample mouse ileum dataset:
-
-```bash
-source .venv/bin/activate
-bash scripts/run_mouse_ileum.sh /Users/quinnj2/Code/ebbf/Xenium_Prime_Mouse_Ileum
-```
-
-If Nextflow reports a session lock error (`Unable to acquire lock on session ...`), identify and stop
-the process holding the lock, then rerun:
-
-```bash
-lsof /Users/quinnj2/Code/ebbf/nextflow/.nextflow/cache/<session-id>/db/LOCK
-kill <PID>
-```
+Results land in `results/<sample>/ebbf/` as `ebbf.parquet`, `ebbf.h5ad` and `cell_boundaries_ebbf.parquet`, with the same contents as the files above. Optional samplesheet columns `model_weights`, `preprocess_dir` and `inference_results` let a sample skip steps that are already done. [`nextflow/README.md`](nextflow/README.md) covers profiles, resuming and the full output layout.
 
 ## Configuration
 
-See `configs/example.yaml` for a full configuration example. Key settings:
+`ebbf-train` reads a YAML file with sections `data`, `model`, `optim`, `train` and `infer`. Only `experiment_name` is required. [`src/ebbf/config.py`](src/ebbf/config.py) defines every key with its default and meaning, and [`configs/example.yaml`](configs/example.yaml) is a complete example.
 
 ```yaml
+experiment_name: my_sample
 data:
-  patch_size: 100 # Spatial patch size
-  max_tx: 32768 # Max transcripts per batch
-
-model:
-  img_resolution: 128 # Internal resolution
-  model_channels: 128 # Model width
-
+  patch_size: 100 # microns
+  max_tx: 32768 # transcripts per patch
 train:
   batch_size: 64
   n_epochs: 350
+infer:
+  device: auto # auto, cuda, mps or cpu
 ```
 
-## License
+## Development
 
-See LICENSE.txt
+```bash
+git clone https://github.com/tansey-lab/ebbf.git
+cd ebbf
+uv sync --group dev
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+```
+
+`make dev` also installs Nextflow, nf-test and the pre-commit hooks.
+
+To run the pipeline end to end on the Xenium Prime mouse ileum dataset with the `test` profile, one epoch on a handful of patches, pass the dataset's zarr directory:
+
+```bash
+bash scripts/run_mouse_ileum.sh /path/to/Xenium_Prime_Mouse_Ileum.zarr
+```
+
+If Nextflow reports `Unable to acquire lock on session`, another Nextflow process still holds the session. Find it with `lsof nextflow/.nextflow/cache/<session-id>/db/LOCK`, stop it and run again.
+
+## Citation
+
+```bibtex
+@article{tosh2026ebbflow,
+  title   = {Flow matching-based transcript assignment with {EBB\&Flow}},
+  author  = {Tosh, Christopher and Quinn, Jeffrey F. and {Data Science TeamLab} and Tansey, Wesley},
+  journal = {bioRxiv},
+  year    = {2026}
+}
+```
+
+<!-- TODO: add a LICENSE.txt at the repository root (pyproject.toml already points to it) and a License section here -->
