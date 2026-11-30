@@ -1,244 +1,179 @@
-# nf-core/ebbf: Usage
+# EBB&Flow pipeline: usage
 
-## :warning: Please read this documentation on the nf-core website: [https://nf-co.re/ebbf/usage](https://nf-co.re/ebbf/usage)
+## Samplesheet
 
-> _Documentation of pipeline parameters is generated automatically from the pipeline schema and can no longer be found in markdown files._
-
-## Introduction
-
-<!-- TODO nf-core: Add documentation about anything specific to running your pipeline. For general topics, please point to (and add to) the main nf-core website. -->
-
-## Samplesheet input
-
-You will need to create a samplesheet with information about the samples you would like to analyse before running the pipeline. Use this parameter to specify its location. It has to be a comma-separated file with 3 columns, and a header row as shown in the examples below.
-
-```bash
---input '[path to samplesheet file]'
-```
-
-### Multiple runs of the same sample
-
-The `sample` identifiers have to be the same when you have re-sequenced the same sample more than once e.g. to increase sequencing depth. The pipeline will concatenate the raw reads before performing any downstream analysis. Below is an example for the same sample sequenced across 3 lanes:
+Pass a CSV file with `--input`, one row per sample.
 
 ```csv title="samplesheet.csv"
-sample,fastq_1,fastq_2
-CONTROL_REP1,AEG588A1_S1_L002_R1_001.fastq.gz,AEG588A1_S1_L002_R2_001.fastq.gz
-CONTROL_REP1,AEG588A1_S1_L003_R1_001.fastq.gz,AEG588A1_S1_L003_R2_001.fastq.gz
-CONTROL_REP1,AEG588A1_S1_L004_R1_001.fastq.gz,AEG588A1_S1_L004_R2_001.fastq.gz
+sample,zarr_dir
+lung_1,/data/xenium/lung_1
+lung_2,/data/spatialdata/lung_2.zarr
 ```
 
-### Full samplesheet
+| Column              | Required | Meaning                                                                                                                    |
+| ------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `sample`            | yes      | Sample name, without spaces. Names the sample's output folder                                                              |
+| `zarr_dir`          | yes      | Xenium Ranger output directory or SpatialData zarr                                                                         |
+| `model_weights`     | no       | A `.pt` checkpoint. Training is skipped and these weights are used for inference                                           |
+| `preprocess_dir`    | no       | A directory holding `stdata.npz` and `transcripts.parquet` from an earlier run. Preprocessing is skipped                   |
+| `inference_results` | no       | A directory of `part-*.parquet` inference shards, either directly or under `<sample>/`. Training and inference are skipped |
 
-The pipeline will auto-detect whether a sample is single- or paired-end using the information provided in the samplesheet. The samplesheet can have as many columns as you desire, however, there is a strict requirement for the first 3 columns to match those defined in the table below.
-
-A final samplesheet file consisting of both single- and paired-end data may look something like the one below. This is for 6 samples, where `TREATMENT_REP3` has been sequenced twice.
-
-```csv title="samplesheet.csv"
-sample,fastq_1,fastq_2
-CONTROL_REP1,AEG588A1_S1_L002_R1_001.fastq.gz,AEG588A1_S1_L002_R2_001.fastq.gz
-CONTROL_REP2,AEG588A2_S2_L002_R1_001.fastq.gz,AEG588A2_S2_L002_R2_001.fastq.gz
-CONTROL_REP3,AEG588A3_S3_L002_R1_001.fastq.gz,AEG588A3_S3_L002_R2_001.fastq.gz
-TREATMENT_REP1,AEG588A4_S4_L003_R1_001.fastq.gz,
-TREATMENT_REP2,AEG588A5_S5_L003_R1_001.fastq.gz,
-TREATMENT_REP3,AEG588A6_S6_L003_R1_001.fastq.gz,
-TREATMENT_REP3,AEG588A6_S6_L004_R1_001.fastq.gz,
-```
-
-| Column    | Description                                                                                                                                                                            |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sample`  | Custom sample name. This entry will be identical for multiple sequencing libraries/runs from the same sample. Spaces in sample names are automatically converted to underscores (`_`). |
-| `fastq_1` | Full path to FastQ file for Illumina short reads 1. File has to be gzipped and have the extension ".fastq.gz" or ".fq.gz".                                                             |
-| `fastq_2` | Full path to FastQ file for Illumina short reads 2. File has to be gzipped and have the extension ".fastq.gz" or ".fq.gz".                                                             |
-
-An [example samplesheet](../assets/samplesheet.csv) has been provided with the pipeline.
+An empty optional cell falls back to the parameter of the same name, such as `--model_weights`, so one run can mix samples at different stages. See [Reusing finished steps](#reusing-finished-steps).
 
 ## Running the pipeline
 
-The typical command for running the pipeline is as follows:
-
 ```bash
-nextflow run nf-core/ebbf --input ./samplesheet.csv --outdir ./results  -profile docker
+nextflow run ebbf/nextflow/main.nf \
+    --input samplesheet.csv \
+    --outdir results \
+    -profile docker
 ```
 
-This will launch the pipeline with the `docker` configuration profile. See below for more information about profiles.
-
-## Postprocess execution model
-
-Postprocess is executed in three stages to enable Nextflow-level parallelism:
-
-1. `EBBF_POSTPROCESS_PREPARE`
-   - Consumes all inference worker parquet outputs for a sample.
-   - Runs the pre-merge postprocess work (dedup/remap, double-grid clustering, and linked component labeling).
-   - Produces one intermediate Step 4 parquet for that sample.
-2. `EBBF_POSTPROCESS_MAP` (fan-out)
-   - Runs in parallel workers, similar to inference fan-out.
-   - Each worker maps a disjoint shard of `ef_cluster_id` values to cells.
-   - Worker count is controlled by `--n_postprocess_workers`.
-3. `EBBF_POSTPROCESS_MERGE` (fan-in)
-   - Merges map worker outputs.
-   - Runs distance enrichment and AnnData generation.
-   - Emits final parquet/h5ad outputs used by downstream reporting.
-
-### Controlling postprocess fan-out
-
-Use `--n_postprocess_workers` to set the number of parallel map workers, for example:
-
-```bash
-nextflow run nf-core/ebbf \
-  --input ./samplesheet.csv \
-  --outdir ./results \
-  --n_postprocess_workers 8 \
-  -profile docker
-```
-
-If not provided, the pipeline default is `4`.
-
-Note that the pipeline will create the following files in your working directory:
-
-```bash
-work                # Directory containing the nextflow working files
-<OUTDIR>            # Finished results in specified location (defined with --outdir)
-.nextflow_log       # Log file from Nextflow
-# Other nextflow hidden files, eg. history of pipeline runs and old logs.
-```
-
-If you wish to repeatedly use the same parameters for multiple runs, rather than specifying each flag in the command, you can specify these in a params file.
-
-Pipeline settings can be provided in a `yaml` or `json` file via `-params-file <file>`.
-
-> [!WARNING]
-> Do not use `-c <file>` to specify parameters as this will result in errors. Custom config files specified with `-c` must only be used for [tuning process resource specifications](https://nf-co.re/docs/usage/configuration#tuning-workflow-resources), other infrastructural tweaks (such as output directories), or module arguments (args).
-
-The above pipeline run specified with a params file in yaml format:
-
-```bash
-nextflow run nf-core/ebbf -profile docker -params-file params.yaml
-```
-
-with:
+Nextflow writes its working files to `work/` and its log to `.nextflow.log` in the directory you run from. To keep a set of parameters, put them in a YAML file and pass it with `-params-file`.
 
 ```yaml title="params.yaml"
-input: './samplesheet.csv'
-outdir: './results/'
-<...>
+input: samplesheet.csv
+outdir: results
+n_epochs: 350
+n_infer_workers: 16
 ```
 
-You can also generate such `YAML`/`JSON` files via [nf-core/launch](https://nf-co.re/launch).
+Give parameters on the command line or with `-params-file`, not in a config file passed with `-c`. Config files are for resources and executors, as described under [Custom resources](#custom-resources).
 
-### Updating the pipeline
+To run a fixed version, check out a tag or commit in your clone before running.
 
-When you run the above command, Nextflow automatically pulls the pipeline code from GitHub and stores it as a cached version. When running the pipeline after this, it will always use the cached version if available - even if the pipeline has been updated since. To make sure that you're running the latest version of the pipeline, make sure that you regularly update the cached version of the pipeline:
+## Profiles
 
-```bash
-nextflow pull nf-core/ebbf
+Choose how software is provided with `-profile`, and combine profiles with commas.
+
+| Profile                                        | Effect                                                                                                                                |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `docker`, `singularity`, `apptainer`, `podman` | Run each step in the `docker.io/jeffquinnmsk/ebbf` image, tagged by the commit in [`version.config`](../../version.config)            |
+| `conda`, `mamba`                               | Build an environment from [`environment.yml`](../../environment.yml), or reuse one passed with `--conda_env_path`                     |
+| `test`                                         | One epoch on a handful of small patches, with loose solver tolerances, to check the setup end to end. Combine with a software profile |
+| `mskcc_iris`                                   | Submit to the MSKCC Iris SLURM cluster                                                                                                |
+| `debug`                                        | Keep the work directory and print each task's host                                                                                    |
+
+## Reusing finished steps
+
+Each sample skips the steps its samplesheet row, or the matching parameter, already provides.
+
+- **`preprocess_dir`** reuses `stdata.npz` and `transcripts.parquet`. Point it at a sample's `results/<sample>/preprocess/` folder from an earlier run.
+- **`model_weights`** skips training and runs inference with the given checkpoint. With `--resume_training true`, training continues from it instead. Weights trained on one sample can be applied to another sample with the same gene panel.
+- **`inference_results`** skips training and inference. The pipeline looks for `part-*.parquet` shards in `<inference_results>/<sample>/` first, then in `<inference_results>/` itself. Preprocessing still runs unless `preprocess_dir` is also given, because post-processing needs its outputs.
+
+## Resuming
+
+Add `-resume` to reuse every task that already finished. The pipeline caches tasks by input file size rather than modification time, so files that were copied or restaged on a shared filesystem still count as unchanged.
+
+Training also copies its checkpoint to `<outdir>/checkpoints/<sample>/` after every attempt. When a training task is interrupted or preempted and retried, it continues from that checkpoint instead of starting over. Training and inference tasks are retried up to 10 times.
+
+## Parallelism
+
+| Parameter                 | Default | Meaning                                                                                     |
+| ------------------------- | ------- | ------------------------------------------------------------------------------------------- |
+| `--n_infer_workers`       | 16      | Inference tasks per sample. Each takes an equal share of the sample's boxes and needs a GPU |
+| `--n_postprocess_workers` | 4       | Tasks per sample that map clusters onto nuclei                                              |
+
+Each sample moves on to post-processing as soon as its own inference tasks finish, without waiting for other samples.
+
+## Parameters
+
+### Inputs and stages
+
+| Parameter             | Default | Meaning                                                                                                                                                  |
+| --------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--input`             |         | The samplesheet                                                                                                                                          |
+| `--outdir`            |         | Results folder                                                                                                                                           |
+| `--tissue_boundaries` |         | Shapefile, GeoJSON or GeoParquet of tissue polygons, used for every sample. Without it, each sample's tissue is found by DBSCAN on its nucleus centroids |
+| `--model_weights`     |         | Checkpoint for samples without their own                                                                                                                 |
+| `--resume_training`   | false   | Continue training from `--model_weights` instead of skipping training                                                                                    |
+| `--preprocess_dir`    |         | Preprocessing outputs for samples without their own                                                                                                      |
+| `--inference_results` |         | Inference shards for samples without their own                                                                                                           |
+| `--conda_env_path`    |         | Existing conda environment for the `conda` profile                                                                                                       |
+
+### Training and inference
+
+The model and training settings are named after their keys in the EBB&Flow config, defined in [`src/ebbf/config.py`](../../src/ebbf/config.py). The pipeline writes them into the config each training and inference task uses.
+
+| Parameter                                             | Default      | Config key                                                        |
+| ----------------------------------------------------- | ------------ | ----------------------------------------------------------------- |
+| `--experiment_name`                                   | `ebbf`       | `experiment_name`                                                 |
+| `--patch_size`, `--patch_padding`                     | 100, 10      | `data.patch_size`, `data.patch_padding`                           |
+| `--max_tx`                                            | 32768        | `data.max_tx`                                                     |
+| `--dataset_size`                                      | 100000       | `data.dataset_size`                                               |
+| `--min_nucs`                                          | 5            | `data.min_nucs`                                                   |
+| `--min_tx_factor`, `--max_tx_factor`                  | 0.75, 1.25   | `data.min_tx_factor`, `data.max_tx_factor`                        |
+| `--oversample_tx_factor`                              | 1.5          | `data.oversample_tx_factor`                                       |
+| `--max_nuc_dropout_prob`                              | 0.2          | `data.max_nuc_dropout_prob`                                       |
+| `--triangle_dirichlet_scale`                          | 25.0         | `data.triangle_dirichlet_scale`                                   |
+| `--max_cell_expansion_factor`                         | 1.5          | `data.max_cell_expansion_factor`                                  |
+| `--max_noise_prob`, `--max_noise_scale`               | 0.15, 3.0    | `data.max_noise_prob`, `data.max_noise_scale`                     |
+| `--img_resolution`                                    | 128          | `model.img_resolution`                                            |
+| `--in_channels`, `--model_channels`, `--out_channels` | 64, 128, 192 | `model.in_channels`, `model.model_channels`, `model.out_channels` |
+| `--num_blocks`                                        | 2            | `model.num_blocks`                                                |
+| `--attn_resolutions`                                  | `'32,16'`    | `model.attn_resolutions`                                          |
+| `--channel_mult`                                      | `'1,2,2,4'`  | `model.channel_mult`                                              |
+| `--channel_mult_emb`, `--channels_per_head`           | 4, 64        | `model.channel_mult_emb`, `model.channels_per_head`               |
+| `--dropout`                                           | 0.1          | `model.dropout`                                                   |
+| `--nuc_channel_frac`                                  | 0.05         | `model.nuc_channel_frac`                                          |
+| `--pred_noise`                                        | true         | `model.pred_noise`                                                |
+| `--lr`, `--clip_grad`                                 | 0.0001, 10.0 | `optim.lr`, `optim.clip_grad`                                     |
+| `--batch_size`                                        | 64           | `train.batch_size`, also the inference batch size                 |
+| `--n_epochs`                                          | 350          | `train.n_epochs`                                                  |
+| `--grad_accum_steps`                                  | 2            | `train.grad_accum_steps`                                          |
+| `--time_skew`                                         | 2.0          | `train.time_skew`                                                 |
+| `--noise_scale_factor`                                | 1.0          | `train.noise_scale_factor`                                        |
+| `--train_num_workers`                                 | 0            | `train.num_workers`                                               |
+| `--wandb_enabled`                                     | false        | `train.wandb_enabled`. Pass the key with `--wandb_api_key`        |
+| `--infer_device`                                      | `auto`       | `infer.device`: `auto`, `cuda`, `mps` or `cpu`                    |
+| `--infer_atol`, `--infer_rtol`                        | 1e-5, 1e-5   | `infer.atol`, `infer.rtol`                                        |
+
+Lists are written as comma-separated strings, as in `--attn_resolutions '32,16'`. Config keys not listed here keep the package defaults. Inference must use the model settings the weights were trained with, so keep the model parameters unchanged when passing `--model_weights` from another run.
+
+### Post-processing and reporting
+
+| Parameter            | Default | Meaning                                                            |
+| -------------------- | ------- | ------------------------------------------------------------------ |
+| `--cluster_distance` | 1.5     | Single-linkage distance for clustering final positions, in microns |
+| `--reporting`        | true    | Write the comparison reports                                       |
+| `--viz_patch_size`   | 500     | Size of each boundary PDF patch, in microns                        |
+
+Other post-processing options, such as `--cd_cutoff` and `--min_tx_count`, keep the `ebbf-postprocess` defaults. To change them, pass them as module arguments in a custom config.
+
+```groovy
+process {
+    withName: 'EBBF_POSTPROCESS_MERGE' {
+        ext.args = '--min_tx_count 100'
+    }
+}
 ```
 
-### Reproducibility
+## Running on a cluster
 
-It is a good idea to specify the pipeline version when running the pipeline on your data. This ensures that a specific version of the pipeline code and software are used when you run your pipeline. If you keep using the same tag, you'll be running the same version of the pipeline, even if there have been changes to the code since.
+Training and inference tasks carry the `process_gpu` label, which requests one GPU whenever the executor is not `local`. On SLURM, that label also sets the MSKCC GPU partitions and node constraint. On another SLURM cluster, override them in a custom config.
 
-First, go to the [nf-core/ebbf releases page](https://github.com/nf-core/ebbf/releases) and find the latest pipeline version - numeric only (eg. `1.3.1`). Then specify this when running the pipeline with `-r` (one hyphen) - eg. `-r 1.3.1`. Of course, you can switch to another version by changing the number after the `-r` flag.
-
-This version number will be logged in reports when you run the pipeline, so that you'll know what you used when you look back in the future. For example, at the bottom of the MultiQC reports.
-
-To further assist in reproducibility, you can use share and reuse [parameter files](#running-the-pipeline) to repeat pipeline runs with the same settings without having to write out a command with every single parameter.
-
-> [!TIP]
-> If you wish to share such profile (such as upload as supplementary material for academic publications), make sure to NOT include cluster specific paths to files, nor institutional specific profiles.
-
-## Core Nextflow arguments
-
-> [!NOTE]
-> These options are part of Nextflow and use a _single_ hyphen (pipeline parameters use a double-hyphen)
-
-### `-profile`
-
-Use this parameter to choose a configuration profile. Profiles can give configuration presets for different compute environments.
-
-Several generic profiles are bundled with the pipeline which instruct the pipeline to use software packaged using different methods (Docker, Singularity, Podman, Shifter, Charliecloud, Apptainer, Conda) - see below.
-
-> [!IMPORTANT]
-> We highly recommend the use of Docker or Singularity containers for full pipeline reproducibility, however when this is not possible, Conda is also supported.
-
-The pipeline also dynamically loads configurations from [https://github.com/nf-core/configs](https://github.com/nf-core/configs) when it runs, making multiple config profiles for various institutional clusters available at run time. For more information and to check if your system is supported, please see the [nf-core/configs documentation](https://github.com/nf-core/configs#documentation).
-
-Note that multiple profiles can be loaded, for example: `-profile test,docker` - the order of arguments is important!
-They are loaded in sequence, so later profiles can overwrite earlier profiles.
-
-If `-profile` is not specified, the pipeline will run locally and expect all software to be installed and available on the `PATH`. This is _not_ recommended, since it can lead to different results on different machines dependent on the computer environment.
-
-- `test`
-  - A profile with a complete configuration for automated testing
-  - Includes links to test data so needs no other parameters
-- `docker`
-  - A generic configuration profile to be used with [Docker](https://docker.com/)
-- `singularity`
-  - A generic configuration profile to be used with [Singularity](https://sylabs.io/docs/)
-- `podman`
-  - A generic configuration profile to be used with [Podman](https://podman.io/)
-- `shifter`
-  - A generic configuration profile to be used with [Shifter](https://nersc.gitlab.io/development/shifter/how-to-use/)
-- `charliecloud`
-  - A generic configuration profile to be used with [Charliecloud](https://charliecloud.io/)
-- `apptainer`
-  - A generic configuration profile to be used with [Apptainer](https://apptainer.org/)
-- `wave`
-  - A generic configuration profile to enable [Wave](https://seqera.io/wave/) containers. Use together with one of the above (requires Nextflow ` 24.03.0-edge` or later).
-- `conda`
-  - A generic configuration profile to be used with [Conda](https://conda.io/docs/). Please only use Conda as a last resort i.e. when it's not possible to run the pipeline with Docker, Singularity, Podman, Shifter, Charliecloud, or Apptainer.
-
-### `-resume`
-
-Specify this when restarting a pipeline. Nextflow will use cached results from any pipeline steps where the inputs are the same, continuing from where it got to previously. For input to be considered the same, not only the names must be identical but the files' contents as well. For more info about this parameter, see [this blog post](https://www.nextflow.io/blog/2019/demystifying-nextflow-resume.html).
-
-You can also supply a run name to resume a specific run: `-resume [run-name]`. Use the `nextflow log` command to show previous run names.
-
-### `-c`
-
-Specify the path to a specific config file (this is a core Nextflow command). See the [nf-core website documentation](https://nf-co.re/usage/configuration) for more information.
-
-## Custom configuration
-
-### Resource requests
-
-Whilst the default requirements set within the pipeline will hopefully work for most people and with most input data, you may find that you want to customise the compute resources that the pipeline requests. Each step in the pipeline has a default set of requirements for number of CPUs, memory and time. For most of the pipeline steps, if the job exits with any of the error codes specified [here](https://github.com/nf-core/rnaseq/blob/4c27ef5610c87db00c3c5a3eed10b1d161abf575/conf/base.config#L18) it will automatically be resubmitted with higher resources request (2 x original, then 3 x original). If it still fails after the third attempt then the pipeline execution is stopped.
-
-To change the resource requests, please see the [max resources](https://nf-co.re/docs/usage/configuration#max-resources) and [tuning workflow resources](https://nf-co.re/docs/usage/configuration#tuning-workflow-resources) section of the nf-core website.
-
-### Custom Containers
-
-In some cases, you may wish to change the container or conda environment used by a pipeline steps for a particular tool. By default, nf-core pipelines use containers and software from the [biocontainers](https://biocontainers.pro/) or [bioconda](https://bioconda.github.io/) projects. However, in some cases the pipeline specified version maybe out of date.
-
-To use a different container from the default container or conda environment specified in a pipeline, please see the [updating tool versions](https://nf-co.re/docs/usage/configuration#updating-tool-versions) section of the nf-core website.
-
-### Custom Tool Arguments
-
-A pipeline might not always support every possible argument or option of a particular tool used in pipeline. Fortunately, nf-core pipelines provide some freedom to users to insert additional parameters that the pipeline does not include by default.
-
-To learn how to provide additional arguments to a particular tool of the pipeline, please see the [customising tool arguments](https://nf-co.re/docs/usage/configuration#customising-tool-arguments) section of the nf-core website.
-
-### nf-core/configs
-
-In most cases, you will only need to create a custom config as a one-off but if you and others within your organisation are likely to be running nf-core pipelines regularly and need to use the same settings regularly it may be a good idea to request that your custom config file is uploaded to the `nf-core/configs` git repository. Before you do this please can you test that the config file works with your pipeline of choice using the `-c` parameter. You can then create a pull request to the `nf-core/configs` repository with the addition of your config file, associated documentation file (see examples in [`nf-core/configs/docs`](https://github.com/nf-core/configs/tree/master/docs)), and amending [`nfcore_custom.config`](https://github.com/nf-core/configs/blob/master/nfcore_custom.config) to include your custom profile.
-
-See the main [Nextflow documentation](https://www.nextflow.io/docs/latest/config.html) for more information about creating your own configuration files.
-
-If you have any questions or issues please send us a message on [Slack](https://nf-co.re/join/slack) on the [`#configs` channel](https://nfcore.slack.com/channels/configs).
-
-## Running in the background
-
-Nextflow handles job submissions and supervises the running jobs. The Nextflow process must run until the pipeline is finished.
-
-The Nextflow `-bg` flag launches Nextflow in the background, detached from your terminal so that the workflow does not stop if you log out of your session. The logs are saved to a file.
-
-Alternatively, you can use `screen` / `tmux` or similar tool to create a detached session which you can log back into at a later time.
-Some HPC setups also allow you to run nextflow within a cluster job submitted your job scheduler (from where it submits more jobs).
-
-## Nextflow memory requirements
-
-In some cases, the Nextflow Java virtual machines can start to request a large amount of memory.
-We recommend adding the following line to your environment to limit this (typically in `~/.bashrc` or `~./bash_profile`):
-
-```bash
-NXF_OPTS='-Xms1g -Xmx4g'
+```groovy
+process {
+    executor = 'slurm'
+    withLabel: 'process_gpu' {
+        queue          = 'gpu'
+        clusterOptions = '--gres=gpu:1'
+    }
+}
 ```
+
+## Custom resources
+
+Pass a config file with `-c` to change resources, executors or module arguments.
+
+```groovy
+process {
+    withName: 'EBBF_TRAIN' {
+        memory = 64.GB
+        time   = 72.h
+    }
+}
+```
+
+See the [Nextflow configuration documentation](https://www.nextflow.io/docs/latest/config.html) for everything a config file can set.
