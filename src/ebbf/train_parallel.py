@@ -1,6 +1,8 @@
 import logging
 import os
 import shutil
+import tempfile
+import uuid
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
@@ -22,25 +24,35 @@ from ebbf.model.model import has_legacy_nuc_embedding, instantiate_model
 logger = logging.getLogger(__name__)
 
 
-def ddp_setup(rank, world_size):
+def make_rendezvous_init_method() -> str:
+    """Return a fresh ``file://`` init method for single-node DDP.
+
+    All ranks run on one node (``mp.spawn``), so the rendezvous file only has to be
+    visible locally. It goes in ``$EBBF_DDP_RDZV_DIR`` if set, else the system temp
+    dir (``$TMPDIR``, which SLURM usually points at job-local storage). The name is
+    unique per launch, so concurrent jobs never share a file, and no TCP port is
+    needed, so jobs on the same node cannot collide on one.
+
+    Must be called once in the parent process and passed to every rank.
+    """
+    rdzv_dir = os.environ.get("EBBF_DDP_RDZV_DIR") or tempfile.gettempdir()
+    os.makedirs(rdzv_dir, exist_ok=True)
+    return "file://" + os.path.join(os.path.abspath(rdzv_dir), f"ebbf_ddp_rdzv_{uuid.uuid4().hex}")
+
+
+def ddp_setup(rank, world_size, init_method: str | None = None):
     """
     Args:
         rank: Unique identifier of each process
         world_size: Total number of processes
+        init_method: Shared rendezvous URL from make_rendezvous_init_method().
+            If None, falls back to env:// (MASTER_ADDR/MASTER_PORT must be set,
+            e.g. by torchrun).
     """
     torch.cuda.set_device(rank)
-    # Use file-based init for SLURM, or env-based for local
-    if "SLURM_JOB_ID" in os.environ:
-        file_path = f"/scratch/tanseyw/{os.environ['SLURM_JOB_ID']}_rdzv"
-        init_method = f"file://{file_path}"
-    else:
-        os.environ.setdefault("MASTER_ADDR", "localhost")
-        os.environ.setdefault("MASTER_PORT", "12355")
-        init_method = "env://"
-
     init_process_group(
         backend="nccl",
-        init_method=init_method,
+        init_method=init_method or "env://",
         rank=rank,
         world_size=world_size,
     )
@@ -287,9 +299,10 @@ def main_distributed(
     dataset_path: str,
     output_dir: str,
     resume_from: str | None = None,
+    init_method: str | None = None,
 ):
     """Distributed training entry point (multi-GPU)."""
-    ddp_setup(rank, world_size)
+    ddp_setup(rank, world_size, init_method)
     num_workers = config.train.num_workers
     dataloader = instantiate_train_dataloader(
         config,

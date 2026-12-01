@@ -74,6 +74,9 @@ Training also copies its checkpoint to `<outdir>/checkpoints/<sample>/` after ev
 | ------------------------- | ------- | ------------------------------------------------------------------------------------------- |
 | `--n_infer_workers`       | 16      | Inference tasks per sample. Each takes an equal share of the sample's boxes and needs a GPU |
 | `--n_postprocess_workers` | 4       | Tasks per sample that map clusters onto nuclei                                              |
+| `--train_gpus`            | 1       | GPUs per training task. Above 1, training uses DistributedDataParallel on one node          |
+
+With `--train_gpus` above 1, `--batch_size` applies to each GPU, so the effective batch is `batch_size × train_gpus × grad_accum_steps`, and each epoch's patches are split across the GPUs. Inference always uses one GPU per task. The GPUs coordinate through a uniquely named file in the task's temp directory (`$TMPDIR`); set `EBBF_DDP_RDZV_DIR` to put it somewhere else.
 
 Each sample moves on to post-processing as soon as its own inference tasks finish, without waiting for other samples.
 
@@ -151,7 +154,7 @@ process {
 
 ## Running on a cluster
 
-Training and inference tasks carry the `process_gpu` label, which requests one GPU whenever the executor is not `local`. On SLURM, that label also sets the MSKCC GPU partitions and node constraint. On another SLURM cluster, override them in a custom config.
+Training and inference tasks carry the `process_gpu` label, which requests GPUs whenever the executor is not `local`: `--train_gpus` for training and one for each inference task. On SLURM, that label also sets the MSKCC GPU partitions and node constraint. On another SLURM cluster, override them in a custom config. A `clusterOptions` override replaces the `--gres` request too, so keep `--train_gpus` in step with it.
 
 ```groovy
 process {

@@ -9,7 +9,7 @@ import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
 from ebbf.config import EBBFConfig
-from ebbf.train_parallel import main_distributed, main_single
+from ebbf.train_parallel import main_distributed, main_single, make_rendezvous_init_method
 
 logger = logging.getLogger(__name__)
 
@@ -53,11 +53,19 @@ def main():
     world_size = torch.cuda.device_count()
     if world_size > 1:
         logger.info("Found %d CUDA device(s), using distributed training...", world_size)
-        mp.spawn(
-            main_distributed,
-            args=(world_size, config, dataset_path, output_dir, resume_from),
-            nprocs=world_size,
-        )
+        init_method = make_rendezvous_init_method()
+        try:
+            mp.spawn(
+                main_distributed,
+                args=(world_size, config, dataset_path, output_dir, resume_from, init_method),
+                nprocs=world_size,
+            )
+        finally:
+            # A crashed rank can leave the rendezvous file behind; it is unique to
+            # this launch, so removing it is always safe.
+            rdzv_file = init_method.removeprefix("file://")
+            if os.path.exists(rdzv_file):
+                os.remove(rdzv_file)
     elif world_size == 1:
         logger.info("Found 1 CUDA device, using single-GPU training...")
         main_single(config, torch.device("cuda:0"), dataset_path, output_dir, resume_from)

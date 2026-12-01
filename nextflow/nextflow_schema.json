@@ -85,6 +85,14 @@
                     "description": "Number of Nextflow workers to fan out postprocess mapping before merge.",
                     "help_text": "Postprocess is split into prepare, map (fan-out), and merge steps. This controls map fan-out worker count.",
                     "fa_icon": "fas fa-microchip"
+                },
+                "train_gpus": {
+                    "type": "integer",
+                    "default": 1,
+                    "minimum": 1,
+                    "description": "Number of GPUs requested for each training task.",
+                    "help_text": "When greater than 1, training runs with DistributedDataParallel across that many GPUs on a single node. `--batch_size` is per GPU, so the effective batch is batch_size x train_gpus x grad_accum_steps. Inference tasks always use one GPU.",
+                    "fa_icon": "fas fa-microchip"
                 }
             }
         },
