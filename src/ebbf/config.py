@@ -28,6 +28,11 @@ class DataConfig:
     dataset_size: float = 1e5
     """Number of samples in the dataset (can be float for scientific notation)."""
 
+    dataset_weighting: str = "area"
+    """How a training dataset is chosen per patch when training on several datasets:
+    'area' (proportional to total tissue box area, i.e. uniform over pooled tissue),
+    'nuclei' (proportional to nucleus count) or 'uniform' (equal per dataset)."""
+
     min_nucs: int = 5
     """Minimum number of nuclei required per patch."""
 

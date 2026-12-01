@@ -129,10 +129,15 @@ def filter_unique_and_remap_tx(input_path: str | list[str], output_path: str, id
     ## Rename to be consistent with everything else
     df = df.rename({"tx_idx": "transcript_id", "tx_x": "x", "tx_y": "y"})
 
-    ## Replace gene indices with gene names
-    df = df.with_columns(
-        pl.col("tx_gene_idx").replace_strict(idx2genes, default="None").alias("feature_name")
-    )
+    ## Gene names: shards from newer inference carry them directly, which does not
+    ## depend on any panel's numbering. Older shards only have indices into this
+    ## slide's gene panel.
+    if "feature_name" in df.collect_schema().names():
+        df = df.with_columns(pl.col("feature_name").cast(pl.String))
+    else:
+        df = df.with_columns(
+            pl.col("tx_gene_idx").replace_strict(idx2genes, default="None").alias("feature_name")
+        )
 
     ## Noise call from the noise head at t=1
     df = df.with_columns((pl.col("tx_noise_prob_1") > 0.5).alias("is_noise"))

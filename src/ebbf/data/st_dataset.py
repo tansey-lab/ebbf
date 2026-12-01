@@ -474,6 +474,30 @@ def build_stdataset(
     return stdata, points_folder, column_mapping
 
 
+def build_gene_panel(
+    stdatas: "list[STDataset]", base_panel: np.ndarray | None = None
+) -> np.ndarray:
+    """Gene panel a model is trained on, shared by every training dataset.
+
+    Without ``base_panel`` this is the sorted union of the datasets' panels. A single
+    dataset's ``genes`` are already ``np.unique`` output, so its panel is unchanged.
+
+    With ``base_panel`` (the panel stored in a checkpoint being resumed), that panel is
+    kept as-is: the gene embedding size is fixed, so every training gene must be in it.
+    """
+    if base_panel is not None:
+        panel = np.asarray(base_panel).astype(str)
+        train_genes = set(np.concatenate([s.genes.astype(str) for s in stdatas]).tolist())
+        missing = sorted(train_genes - set(panel.tolist()))
+        if missing:
+            raise ValueError(
+                f"{len(missing)} gene(s) in the training data are not in the checkpoint's "
+                f"gene panel ({len(panel)} genes), which cannot grow: {missing[:20]}"
+            )
+        return panel
+    return np.unique(np.concatenate([s.genes.astype(str) for s in stdatas]))
+
+
 class STDataset:
     def __init__(
         self,
@@ -525,17 +549,55 @@ class STDataset:
         res = np.load(fname, allow_pickle=True)
         return cls(**res)
 
+    @property
+    def n_nuclei(self) -> int:
+        return int(self.nuc_xy.shape[0])
+
+    def tissue_area(self) -> float:
+        """Total area of the kept boxes (the region patches are drawn from)."""
+        b = np.asarray(self.boxes, dtype=np.float64)
+        if b.size == 0:
+            return 0.0
+        return float(np.sum((b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])))
+
+    def gene_index_map(self, gene_panel: np.ndarray) -> np.ndarray:
+        """Position in ``gene_panel`` of each of this dataset's genes."""
+        panel = np.asarray(gene_panel).astype(str)
+        panel_idx = {g: i for i, g in enumerate(panel)}
+        genes = self.genes.astype(str)
+        missing = [str(g) for g in genes if g not in panel_idx]
+        if missing:
+            raise ValueError(f"Genes not in panel: {missing[:20]}")
+        return np.array([panel_idx[g] for g in genes], dtype=np.int64)
+
     def get_nuc_dataset(
-        self, patch_size: float, patch_padding: float, dataset_size: int, min_nucs: int
+        self,
+        patch_size: float,
+        patch_padding: float,
+        dataset_size: int,
+        min_nucs: int,
+        gene_panel: np.ndarray | None = None,
     ):
+        """Training dataset of nuclear patches.
+
+        ``gene_panel``: when set, gene columns are remapped into this panel (e.g. the
+        union panel shared across several training datasets) instead of ``self.genes``.
+        """
 
         n_nucs = self.nuc_xy.shape[0]
-        n_genes = self.genes.shape[0]
+        if gene_panel is None:
+            n_genes = self.genes.shape[0]
+            gene_idx = self.nuc_countmat_gene_idx
+        else:
+            n_genes = len(gene_panel)
+            gene_idx = self.gene_index_map(gene_panel)[
+                np.asarray(self.nuc_countmat_gene_idx, dtype=np.int64)
+            ]
 
         nuc2genes = csr_array(
             (
                 self.nuc_countmat_counts,
-                (self.nuc_countmat_nuc_idx, self.nuc_countmat_gene_idx),
+                (self.nuc_countmat_nuc_idx, gene_idx),
             ),
             shape=(n_nucs, n_genes),
         )

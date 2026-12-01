@@ -5,6 +5,7 @@
 */
 include { EBBF_PREPROCESS           } from '../modules/local/preprocess'
 include { EBBF_TRAIN                } from '../modules/local/train'
+include { EBBF_TRAIN_JOINT          } from '../modules/local/train'
 include { EBBF_INFER                } from '../modules/local/infer'
 include { EBBF_POSTPROCESS_PREPARE  } from '../modules/local/postprocess'
 include { EBBF_POSTPROCESS_MAP      } from '../modules/local/postprocess'
@@ -23,7 +24,12 @@ include { softwareVersionsToYAML    } from '../subworkflows/nf-core/utils_nfcore
 // Samplesheet columns that select which stages a sample skips. They arrive as
 // meta entries (see assets/schema_input.json) and are removed from meta before
 // any process sees it.
-def OVERRIDE_KEYS = ['preprocess_dir', 'model_weights', 'inference_results']
+def overrideKeys() { ['preprocess_dir', 'model_weights', 'inference_results'] }
+
+// meta.id of the single model trained under --joint_training. It names the training
+// task, its checkpoint dir (${outdir}/checkpoints/joint_model) and its published
+// outputs (${outdir}/joint_model/train), so no sample may use it.
+def jointModelId() { 'joint_model' }
 
 // file() with a glob returns a List for many matches, a bare Path for one, and
 // an empty List for none — normalise all three to a List.
@@ -69,7 +75,10 @@ workflow EBBF {
                 model_weights    : meta.model_weights     ?: params.model_weights,
                 inference_results: meta.inference_results ?: params.inference_results,
             ]
-            [ meta.findAll { k, _v -> !(k in OVERRIDE_KEYS) }, zarr_dir, opts ]
+            if (params.joint_training && meta.id == jointModelId()) {
+                error("Sample name '${jointModelId()}' is reserved for the joint model under --joint_training; rename that sample")
+            }
+            [ meta.findAll { k, _v -> !(k in overrideKeys()) }, zarr_dir, opts ]
         }
 
     ch_sample_zarr = ch_input.map { meta, zarr_dir, _opts -> [ meta, zarr_dir ] }
@@ -152,10 +161,35 @@ workflow EBBF {
             to_train  : true
         }
 
-    EBBF_TRAIN(ch_train_branch.to_train.map { meta, _opts, dataset -> [ meta, dataset ] })
-    ch_versions = ch_versions.mix(EBBF_TRAIN.out.versions.first())
+    if (params.joint_training) {
+        //
+        // --joint_training: one model for the whole samplesheet. It trains on EVERY
+        // sample's dataset, including samples that skip training or inference via
+        // their overrides, so handing finished work back on a later run never changes
+        // the training set (and so never retrains the joint model). It runs only if
+        // some sample actually needs its weights, and waits for all preprocessing.
+        // Datasets are sorted by sample id so the task hash is stable across runs.
+        //
+        ch_joint_input = ch_dataset
+            .toSortedList { a, b -> a[0].id <=> b[0].id }
+            .map { pairs -> [ [ id: jointModelId() ], pairs.collect { pair -> pair[1] } ] }
+            .combine(ch_train_branch.to_train.count())
+            .filter { _meta, _datasets, n_to_train -> n_to_train > 0 }
+            .map { meta, datasets, _n -> [ meta, datasets ] }
 
-    ch_weights = EBBF_TRAIN.out.weights
+        EBBF_TRAIN_JOINT(ch_joint_input)
+        ch_versions = ch_versions.mix(EBBF_TRAIN_JOINT.out.versions.first())
+
+        ch_trained_weights = ch_train_branch.to_train
+            .combine(EBBF_TRAIN_JOINT.out.weights.map { _meta, weights -> weights })
+            .map { meta, _opts, _dataset, weights -> [ meta, weights ] }
+    } else {
+        EBBF_TRAIN(ch_train_branch.to_train.map { meta, _opts, dataset -> [ meta, dataset ] })
+        ch_versions = ch_versions.mix(EBBF_TRAIN.out.versions.first())
+        ch_trained_weights = EBBF_TRAIN.out.weights
+    }
+
+    ch_weights = ch_trained_weights
         .mix(
             ch_train_branch.skip_train.map { meta, opts, _dataset ->
                 [ meta, file(opts.model_weights, checkIfExists: true) ]

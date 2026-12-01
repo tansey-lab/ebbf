@@ -1,6 +1,8 @@
 import logging
 import os
 import shutil
+import tempfile
+import uuid
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
@@ -22,25 +24,35 @@ from ebbf.model.model import has_legacy_nuc_embedding, instantiate_model
 logger = logging.getLogger(__name__)
 
 
-def ddp_setup(rank, world_size):
+def make_rendezvous_init_method() -> str:
+    """Return a fresh ``file://`` init method for single-node DDP.
+
+    All ranks run on one node (``mp.spawn``), so the rendezvous file only has to be
+    visible locally. It goes in ``$EBBF_DDP_RDZV_DIR`` if set, else the system temp
+    dir (``$TMPDIR``, which SLURM usually points at job-local storage). The name is
+    unique per launch, so concurrent jobs never share a file, and no TCP port is
+    needed, so jobs on the same node cannot collide on one.
+
+    Must be called once in the parent process and passed to every rank.
+    """
+    rdzv_dir = os.environ.get("EBBF_DDP_RDZV_DIR") or tempfile.gettempdir()
+    os.makedirs(rdzv_dir, exist_ok=True)
+    return "file://" + os.path.join(os.path.abspath(rdzv_dir), f"ebbf_ddp_rdzv_{uuid.uuid4().hex}")
+
+
+def ddp_setup(rank, world_size, init_method: str | None = None):
     """
     Args:
         rank: Unique identifier of each process
         world_size: Total number of processes
+        init_method: Shared rendezvous URL from make_rendezvous_init_method().
+            If None, falls back to env:// (MASTER_ADDR/MASTER_PORT must be set,
+            e.g. by torchrun).
     """
     torch.cuda.set_device(rank)
-    # Use file-based init for SLURM, or env-based for local
-    if "SLURM_JOB_ID" in os.environ:
-        file_path = f"/scratch/tanseyw/{os.environ['SLURM_JOB_ID']}_rdzv"
-        init_method = f"file://{file_path}"
-    else:
-        os.environ.setdefault("MASTER_ADDR", "localhost")
-        os.environ.setdefault("MASTER_PORT", "12355")
-        init_method = "env://"
-
     init_process_group(
         backend="nccl",
-        init_method=init_method,
+        init_method=init_method or "env://",
         rank=rank,
         world_size=world_size,
     )
@@ -57,8 +69,12 @@ class Trainer:
         output_dir: str,
         is_distributed: bool = False,
         is_main_process: bool = True,
+        genes: "list[str] | None" = None,
     ) -> None:
         self.device = device
+        ## Gene panel the model's gene embedding is indexed by; saved in every checkpoint
+        ## so inference can map any slide's genes onto it.
+        self.genes: list[str] | None = [str(g) for g in genes] if genes is not None else None
         self.config = config
         self.is_distributed = is_distributed
         self.is_main_process = is_main_process
@@ -111,6 +127,9 @@ class Trainer:
 
             ## Save out the configurations
             OmegaConf.save(config, os.path.join(self.output_dir, "config.yaml"))
+            if self.genes is not None:
+                with open(os.path.join(self.output_dir, "genes.txt"), "w") as f:
+                    f.write("\n".join(self.genes) + "\n")
 
     def _get_model_module(self):
         """Get the underlying model (unwrap DDP if needed)."""
@@ -244,6 +263,8 @@ class Trainer:
             "optimizer": self.optimizer.state_dict(),
             "epoch": epoch,
         }
+        if self.genes is not None:
+            to_save["genes"] = self.genes
         torch.save(to_save, os.path.join(self.output_dir, "chkpoint.pt"))
 
     def train(self, start_epoch: int = 0, resume_from: str | None = None):
@@ -284,20 +305,22 @@ def main_distributed(
     rank: int,
     world_size: int,
     config: EBBFConfig,
-    dataset_path: str,
+    dataset_paths: str | list[str],
     output_dir: str,
     resume_from: str | None = None,
+    init_method: str | None = None,
 ):
     """Distributed training entry point (multi-GPU)."""
-    ddp_setup(rank, world_size)
+    ddp_setup(rank, world_size, init_method)
     num_workers = config.train.num_workers
-    dataloader = instantiate_train_dataloader(
+    dataloader, genes = instantiate_train_dataloader(
         config,
-        dataset_path=dataset_path,
+        dataset_paths=dataset_paths,
         distributed=True,
         num_workers=num_workers,
         world_size=world_size,
         rank=rank,
+        resume_from=resume_from,
     )
 
     device = torch.device(f"cuda:{rank}")
@@ -335,6 +358,7 @@ def main_distributed(
         output_dir=output_dir,
         is_distributed=True,
         is_main_process=(rank == 0),
+        genes=list(genes),
     )
     trainer.train(start_epoch=start_epoch, resume_from=resume_from)
     destroy_process_group()
@@ -343,7 +367,7 @@ def main_distributed(
 def main_single(
     config: EBBFConfig,
     device: torch.device,
-    dataset_path: str,
+    dataset_paths: str | list[str],
     output_dir: str,
     resume_from: str | None = None,
 ):
@@ -354,8 +378,12 @@ def main_single(
         f"Initializing DataLoader with {num_workers} workers, "
         f"max_tx={config.data.max_tx}, dataset_size={config.data.dataset_size}"
     )
-    dataloader = instantiate_train_dataloader(
-        config, dataset_path=dataset_path, distributed=False, num_workers=num_workers
+    dataloader, genes = instantiate_train_dataloader(
+        config,
+        dataset_paths=dataset_paths,
+        distributed=False,
+        num_workers=num_workers,
+        resume_from=resume_from,
     )
     logger.info("DataLoader initialized, workers starting to prefetch batches...")
 
@@ -391,6 +419,7 @@ def main_single(
         output_dir=output_dir,
         is_distributed=False,
         is_main_process=True,
+        genes=list(genes),
     )
     trainer.train(start_epoch=start_epoch, resume_from=resume_from)
 
