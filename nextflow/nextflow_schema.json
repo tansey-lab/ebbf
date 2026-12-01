@@ -86,6 +86,21 @@
                     "help_text": "Postprocess is split into prepare, map (fan-out), and merge steps. This controls map fan-out worker count.",
                     "fa_icon": "fas fa-microchip"
                 },
+                "joint_training": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Train one model on every sample in the samplesheet instead of one model per sample.",
+                    "help_text": "Each sample is still preprocessed, inferred and post-processed separately. The joint model trains on every sample's dataset, with each patch drawn from a randomly chosen sample (see dataset_weighting) and genes mapped into the union gene panel. Its outputs go to <outdir>/joint_model/. Set model_weights to reuse a finished joint model.",
+                    "fa_icon": "fas fa-object-group"
+                },
+                "dataset_weighting": {
+                    "type": "string",
+                    "default": "area",
+                    "enum": ["area", "nuclei", "uniform"],
+                    "description": "With joint_training, how each training patch's sample is chosen.",
+                    "help_text": "'area' weights samples by tissue area (uniform over all pooled tissue), 'nuclei' by nucleus count, 'uniform' equally.",
+                    "fa_icon": "fas fa-balance-scale"
+                },
                 "train_gpus": {
                     "type": "integer",
                     "default": 1,

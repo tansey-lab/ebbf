@@ -19,7 +19,17 @@ def main():
 
     parser = argparse.ArgumentParser(description="Train EBB&Flow model")
     parser.add_argument("--config", type=str, required=True, help="Path to config YAML file")
-    parser.add_argument("--dataset", type=str, required=True, help="Path to STDataset file (.npz)")
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        nargs="+",
+        required=True,
+        help=(
+            "Path(s) to STDataset file(s) (.npz). With several, one model is trained on all "
+            "of them: each patch is drawn from a randomly chosen dataset (weighted by "
+            "data.dataset_weighting) and genes are mapped into the union gene panel."
+        ),
+    )
     parser.add_argument(
         "--output_dir",
         type=str,
@@ -39,7 +49,7 @@ def main():
     yaml_config = OmegaConf.load(args.config)
     config = OmegaConf.merge(schema, yaml_config)
 
-    dataset_path: str = args.dataset
+    dataset_paths: list[str] = args.dataset
     output_dir: str = args.output_dir
     resume_from: str | None = args.resume_from
 
@@ -57,7 +67,7 @@ def main():
         try:
             mp.spawn(
                 main_distributed,
-                args=(world_size, config, dataset_path, output_dir, resume_from, init_method),
+                args=(world_size, config, dataset_paths, output_dir, resume_from, init_method),
                 nprocs=world_size,
             )
         finally:
@@ -68,7 +78,7 @@ def main():
                 os.remove(rdzv_file)
     elif world_size == 1:
         logger.info("Found 1 CUDA device, using single-GPU training...")
-        main_single(config, torch.device("cuda:0"), dataset_path, output_dir, resume_from)
+        main_single(config, torch.device("cuda:0"), dataset_paths, output_dir, resume_from)
     else:
         logger.info("No CUDA devices found, running on CPU...")
-        main_single(config, torch.device("cpu"), dataset_path, output_dir, resume_from)
+        main_single(config, torch.device("cpu"), dataset_paths, output_dir, resume_from)

@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from copy import deepcopy
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.dataset as ds
 import torch
 from scipy.sparse import csr_array
@@ -157,6 +158,47 @@ class NuclearPatchDataset(Dataset):
         return self._sample_patch()
 
 
+class MultiNuclearPatchDataset(Dataset):
+    """Draw each patch from one of several NuclearPatchDatasets, chosen at random.
+
+    Every patch is self-contained (its nuclei, gene distributions and polygons come from
+    a single dataset), so batches can freely mix datasets. The children must share one
+    gene panel (see ``ebbf.data.st_dataset.build_gene_panel``).
+    """
+
+    def __init__(
+        self,
+        datasets: list[NuclearPatchDataset],
+        weights: np.ndarray,
+        dataset_size: int,
+    ):
+        if len(datasets) == 0:
+            raise ValueError("MultiNuclearPatchDataset needs at least one dataset")
+        n_genes = {d.n_genes for d in datasets}
+        if len(n_genes) != 1:
+            raise ValueError(f"Datasets must share one gene panel; got n_genes={n_genes}")
+        has_polygons = {d.cell_polygons is not None for d in datasets}
+        if len(has_polygons) != 1:
+            raise ValueError(
+                "Datasets must all have cell polygons or all lack them, so patches can be "
+                "batched together"
+            )
+        weights = np.asarray(weights, dtype=np.float64)
+        if weights.shape != (len(datasets),) or (weights < 0).any() or weights.sum() <= 0:
+            raise ValueError(f"Invalid dataset weights: {weights}")
+        self.datasets = datasets
+        self.weights = torch.from_numpy(weights / weights.sum()).double()
+        self.n_genes: int = n_genes.pop()
+        self.dataset_size = dataset_size
+
+    def __len__(self):
+        return self.dataset_size
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        k = torch.multinomial(self.weights, 1).item()
+        return self.datasets[k]._sample_patch()
+
+
 def nuclear_patch_collate_fn(batch: tuple[dict[str, torch.Tensor]]):
     batch = NuclearBatch(
         patch_center=torch.concat([x["patch_center"] for x in batch], dim=0),
@@ -193,7 +235,16 @@ class TxPatchDataset(IterableDataset):
         nuc_ellipse_mat: np.ndarray | None = None,
         x_col: str = "x",
         y_col: str = "y",
+        output_genes: np.ndarray | None = None,
     ):
+        """``genes`` is the model's gene panel and sets ``tx_gene_idx`` (the model input).
+
+        ``output_genes`` (optional) is the slide's own panel. When set, each element also
+        carries ``tx_out_gene_idx``, the gene's index in that panel, which is what gets
+        written to inference shards as ``tx_gene_idx`` for older consumers. Shards also
+        carry the gene names (``feature_name``, see ``output_gene_names``), so they do
+        not depend on any panel's numbering.
+        """
 
         self.boxes = boxes
         self.patch_padding = patch_padding
@@ -206,8 +257,15 @@ class TxPatchDataset(IterableDataset):
         self.nuc_ellipse_mat = nuc_ellipse_mat
         self.x_col = x_col
         self.y_col = y_col
-        gene2idx = {x: i for i, x in enumerate(genes)}
-        self.gene_lookup = np.vectorize(gene2idx.get)
+        self.gene2idx = {str(x): i for i, x in enumerate(genes)}
+        self._warned_unknown_genes = False
+        self.out_gene2idx = (
+            {str(x): i for i, x in enumerate(output_genes)} if output_genes is not None else None
+        )
+        ## Names for the indices written to shards (tx_out_gene_idx if set, else tx_gene_idx)
+        self.output_gene_names = np.asarray(
+            output_genes if output_genes is not None else genes
+        ).astype(str)
 
         # Calculate patch grid
         self.step_size = patch_size - overlap
@@ -273,9 +331,41 @@ class TxPatchDataset(IterableDataset):
         if n_tx == 0:
             return
 
-        res["tx_gene_idx"] = torch.from_numpy(
-            self.gene_lookup(patch_table["feature_name"].to_numpy())
-        ).long()
+        ## Map genes to model indices. Genes outside the model's panel (possible when the
+        ## model was trained on other slides) are dropped and left unassigned, like
+        ## non-gene control transcripts.
+        feature_names = patch_table["feature_name"].to_numpy().astype(str)
+        gene_idx = np.fromiter(
+            (self.gene2idx.get(g, -1) for g in feature_names),
+            dtype=np.int64,
+            count=feature_names.shape[0],
+        )
+        known = gene_idx >= 0
+        if not known.all():
+            if not self._warned_unknown_genes:
+                logger.warning(
+                    "Dropping transcripts of genes not in the model's gene panel "
+                    "(e.g. %s); further drops are not logged.",
+                    sorted(str(g) for g in set(feature_names[~known]))[:20],
+                )
+                self._warned_unknown_genes = True
+            res["tx_xy"] = res["tx_xy"][torch.from_numpy(known)]
+            patch_table = patch_table.filter(pa.array(known))
+            gene_idx = gene_idx[known]
+            n_tx = res["tx_xy"].shape[0]
+            if n_tx == 0:
+                return
+
+        res["tx_gene_idx"] = torch.from_numpy(gene_idx).long()
+        if self.out_gene2idx is not None:
+            names = feature_names[known] if not known.all() else feature_names
+            res["tx_out_gene_idx"] = torch.from_numpy(
+                np.fromiter(
+                    (self.out_gene2idx.get(g, -1) for g in names),
+                    dtype=np.int64,
+                    count=names.shape[0],
+                )
+            ).long()
         res["tx_nuc_idx"] = torch.from_numpy(np.full((n_tx,), fill_value=-1, dtype=np.int64)).long()
         res["tx_idx"] = torch.from_numpy(patch_table["transcript_id"].to_numpy().copy()).long()
 

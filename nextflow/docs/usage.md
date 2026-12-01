@@ -59,8 +59,19 @@ Choose how software is provided with `-profile`, and combine profiles with comma
 Each sample skips the steps its samplesheet row, or the matching parameter, already provides.
 
 - **`preprocess_dir`** reuses `stdata.npz` and `transcripts.parquet`. Point it at a sample's `results/<sample>/preprocess/` folder from an earlier run.
-- **`model_weights`** skips training and runs inference with the given checkpoint. With `--resume_training true`, training continues from it instead. Weights trained on one sample can be applied to another sample with the same gene panel.
+- **`model_weights`** skips training and runs inference with the given checkpoint. With `--resume_training true`, training continues from it instead. Checkpoints store the gene panel they were trained on, so weights can be applied to any sample: genes the model never saw are left unassigned, like control probes.
 - **`inference_results`** skips training and inference. The pipeline looks for `part-*.parquet` shards in `<inference_results>/<sample>/` first, then in `<inference_results>/` itself. Preprocessing still runs unless `preprocess_dir` is also given, because post-processing needs its outputs.
+
+## Joint training
+
+By default each sample trains its own model. With `--joint_training true`, the pipeline trains one model on every sample in the samplesheet and uses it for all of them. Each sample is still preprocessed separately and in parallel. Inference and post-processing also stay per sample.
+
+- Each training patch comes from a randomly chosen sample. `--dataset_weighting` sets the odds: `area` (default) by tissue area, which is the same as sampling uniformly over all the pooled tissue; `nuclei` by nucleus count; `uniform` gives every sample the same share.
+- The model learns the union of the samples' gene panels, and each sample's genes are mapped onto it.
+- Training starts once every sample is preprocessed. It uses one task named `joint_model`, so its outputs go to `<outdir>/joint_model/train/` and its checkpoint to `<outdir>/checkpoints/joint_model/`. No sample may be called `joint_model`.
+- The training set is the whole samplesheet, including samples whose row supplies `model_weights` or `inference_results`. Handing finished work back on a later run therefore never retrains the joint model. Adding or removing a sample does.
+- To skip training and reuse a finished joint model, pass its checkpoint as `--model_weights`, e.g. `<outdir>/joint_model/train/model_output/chkpoint.pt`. With `--resume_training true` the joint model continues from it instead. Every gene in the samples must be in that checkpoint's panel.
+- `--train_gpus` and the training resources apply to the joint task as they do to per-sample training. Training on several samples needs more memory, roughly the sum of their `stdata.npz` sizes.
 
 ## Resuming
 
@@ -91,6 +102,8 @@ Each sample moves on to post-processing as soon as its own inference tasks finis
 | `--tissue_boundaries` |         | Shapefile, GeoJSON or GeoParquet of tissue polygons, used for every sample. Without it, each sample's tissue is found by DBSCAN on its nucleus centroids |
 | `--model_weights`     |         | Checkpoint for samples without their own                                                                                                                 |
 | `--resume_training`   | false   | Continue training from `--model_weights` instead of skipping training                                                                                    |
+| `--joint_training`    | false   | Train one model on every sample in the samplesheet instead of one per sample. See [Joint training](#joint-training)                                      |
+| `--dataset_weighting` | `area`  | With `--joint_training`, how each training patch's sample is chosen: `area`, `nuclei` or `uniform`                                                       |
 | `--preprocess_dir`    |         | Preprocessing outputs for samples without their own                                                                                                      |
 | `--inference_results` |         | Inference shards for samples without their own                                                                                                           |
 | `--conda_env_path`    |         | Existing conda environment for the `conda` profile                                                                                                       |
@@ -172,7 +185,7 @@ Pass a config file with `-c` to change resources, executors or module arguments.
 
 ```groovy
 process {
-    withName: 'EBBF_TRAIN' {
+    withName: 'EBBF_TRAIN|EBBF_TRAIN_JOINT' {
         memory = 64.GB
         time   = 72.h
     }
