@@ -140,7 +140,7 @@ The model and training settings are named after their keys in the EBB&Flow confi
 | `--grad_accum_steps`                                  | 2            | `train.grad_accum_steps`                                          |
 | `--time_skew`                                         | 2.0          | `train.time_skew`                                                 |
 | `--noise_scale_factor`                                | 1.0          | `train.noise_scale_factor`                                        |
-| `--train_num_workers`                                 | 0            | `train.num_workers`                                               |
+| `--train_num_workers`                                 | 8            | `train.num_workers`, per GPU. Training requests `train_gpus × (train_num_workers + 2)` cpus |
 | `--wandb_enabled`                                     | false        | `train.wandb_enabled`. Pass the key with `--wandb_api_key`        |
 | `--infer_device`                                      | `auto`       | `infer.device`: `auto`, `cuda`, `mps` or `cpu`                    |
 | `--infer_atol`, `--infer_rtol`                        | 1e-5, 1e-5   | `infer.atol`, `infer.rtol`                                        |

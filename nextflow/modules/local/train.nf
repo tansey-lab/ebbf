@@ -1,12 +1,11 @@
-// Shared by EBBF_TRAIN (one sample) and EBBF_TRAIN_JOINT (one model over every sample).
+// Shared by EBBF_TRAIN (one sample) and EBBF_TRAIN_JOINT (one model over every sample):
+// both render their script through trainScript().
 //
-// EBBF_TRAIN keeps its script block inline and untouched: Nextflow hashes a process's
-// script *source* (plus the values it references), so even a no-op refactor of that
-// block would re-run every completed per-sample training task on `-resume` — and,
-// through the new weights paths, all of their inference. EBBF_TRAIN_JOINT renders the
-// same script through trainScript(), plus `data.dataset_weighting`;
-// tests/test_nextflow_train.py checks the two stay in sync. Directives
-// (beforeScript/afterScript) are not hashed, so both processes share those helpers.
+// Nextflow hashes a process's script source and the values it references, so editing
+// trainScript() re-runs training on `-resume` (resuming from the persistent checkpoint)
+// and then all downstream inference. To reuse finished weights after such a change, set
+// `model_weights` (samplesheet column or --model_weights) without --resume_training,
+// which skips training.
 
 // Stage the persistent checkpoint of training run `id` before a task starts (retries).
 def stageCheckpointScript(String id) {
@@ -55,7 +54,7 @@ def trainScript(Map meta, String dataset_args, String process_name) {
     // Stable, deterministic run id derived from the output dir basename + sample.
     // Must NOT vary between runs: Nextflow folds the resolved script text into the
     // task hash, so a per-run-random value (e.g. workflow.runName) would change the
-    // hash on every `-resume` and force EBBF_TRAIN to re-execute — which rewrites
+    // hash on every `-resume` and force training to re-execute — which rewrites
     // chkpoint.pt and needlessly invalidates all downstream inference.
     def run_id = "${file(params.outdir).name}_${meta.id}"
     """
@@ -180,113 +179,7 @@ process EBBF_TRAIN {
     path "versions.yml"                  , emit: versions
 
     script:
-    def attn_res = params.attn_resolutions.tokenize(',').collect { v -> v.trim() as int }
-    def chan_mult = params.channel_mult.tokenize(',').collect { v -> v.trim() as int }
-    def wandb_key = params.wandb_api_key ?: ''
-    def model_weights = params.model_weights ?: ''
-    // Stable, deterministic run id derived from the output dir basename + sample.
-    // Must NOT vary between runs: Nextflow folds the resolved script text into the
-    // task hash, so a per-run-random value (e.g. workflow.runName) would change the
-    // hash on every `-resume` and force EBBF_TRAIN to re-execute — which rewrites
-    // chkpoint.pt and needlessly invalidates all downstream inference.
-    def run_id = "${file(params.outdir).name}_${meta.id}"
-    """
-    mkdir -p model_output
-
-    # Check for checkpoint staged by beforeScript from previous attempt
-    # Priority: prev_checkpoint.pt (retry) > model_weights (user-provided)
-    RESUME_FLAG=""
-    if [ -f "prev_checkpoint.pt" ]; then
-        RESUME_FLAG="--resume_from prev_checkpoint.pt"
-        echo "Resuming from staged checkpoint"
-    elif [ -n "${model_weights}" ]; then
-        RESUME_FLAG="--resume_from ${model_weights}"
-        echo "Resuming from provided weights: ${model_weights}"
-    fi
-
-    # Generate config from params
-    cat > train_config.yaml << 'EOFCONFIG'
-experiment_name: ${params.experiment_name}
-seed: ${params.seed}
-
-data:
-  patch_size: ${params.patch_size}
-  patch_padding: ${params.patch_padding}
-  max_tx: ${params.max_tx}
-  dataset_size: ${params.dataset_size}
-  min_nucs: ${params.min_nucs}
-  min_tx_factor: ${params.min_tx_factor}
-  max_tx_factor: ${params.max_tx_factor}
-  oversample_tx_factor: ${params.oversample_tx_factor}
-  max_nuc_dropout_prob: ${params.max_nuc_dropout_prob}
-  triangle_dirichlet_scale: ${params.triangle_dirichlet_scale}
-  max_cell_expansion_factor: ${params.max_cell_expansion_factor}
-  max_noise_prob: ${params.max_noise_prob}
-  max_noise_scale: ${params.max_noise_scale}
-
-model:
-  conditioned: nuc
-  img_resolution: ${params.img_resolution}
-  in_channels: ${params.in_channels}
-  model_channels: ${params.model_channels}
-  out_channels: ${params.out_channels}
-  num_blocks: ${params.num_blocks}
-  attn_resolutions: ${attn_res}
-  dropout: ${params.dropout}
-  channel_mult: ${chan_mult}
-  channel_mult_emb: ${params.channel_mult_emb}
-  channels_per_head: ${params.channels_per_head}
-  nuc_channel_frac: ${params.nuc_channel_frac}
-  splat: true
-  pred_noise: ${params.pred_noise}
-
-optim:
-  optimizer: AdamW
-  lr: ${params.lr}
-  beta1: 0.9
-  beta2: 0.999
-  clip_grad: ${params.clip_grad}
-  eps: 1.0e-8
-  use_scaler: false
-
-train:
-  use_ema: true
-  ema_warmup_epochs: 100
-  save_freq: 1
-  batch_size: ${params.batch_size}
-  n_epochs: ${params.n_epochs}
-  grad_accum_steps: ${params.grad_accum_steps}
-  time_skew: ${params.time_skew}
-  num_workers: ${params.train_num_workers}
-  wandb_enabled: ${params.wandb_enabled}
-  noise_scale_factor: ${params.noise_scale_factor}
-
-infer:
-  tx_fname: null
-  batch_size: ${params.infer_batch_size}
-  model_checkpoint: null
-  atol: 1.0e-5
-  rtol: 1.0e-5
-  device: ${params.infer_device}
-EOFCONFIG
-
-    # Set wandb API key if provided
-    if [ -n "${wandb_key}" ]; then
-        export WANDB_API_KEY="${wandb_key}"
-    fi
-
-    # Consistent run ID across retries/resumes so wandb resumes the same run
-    # (and so this value never varies the Nextflow task hash — see run_id above).
-    export WANDB_RUN_ID="${run_id}"
-    export WANDB_RESUME="allow"
-
-    ebbf-train --config train_config.yaml --dataset ${dataset} --output_dir model_output \$RESUME_FLAG
-
-    cat <<-END_VERSIONS > versions.yml
-"${task.process}":
-    ebbf: \$(python -c "import ebbf; print(ebbf.__version__)" 2>/dev/null || echo "1.0.0")
-END_VERSIONS
-    """
+    trainScript(meta, dataset.toString(), task.process)
 }
 
 // One model trained on every sample's dataset (--joint_training). Each patch is drawn
