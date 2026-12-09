@@ -114,36 +114,113 @@ def _cluster_fragment(fragment_path: str) -> str:
 ###############
 ### STEP 1 ###
 ##############
-def filter_unique_and_remap_tx(input_path: str | list[str], output_path: str, idx2genes: dict):
-    logger.info("filter_unique_and_remap_tx: deduplicating transcripts and remapping gene indices")
 
-    ## Keep the copy of each transcript from the patch whose center it is closest to,
-    ## with the same tie-breaking as inference
-    df = (
-        pl.scan_parquet(input_path)
-        .sort(DEDUP_SORT_COLS)
-        .unique(subset="tx_idx", keep="first")
-        .drop(["tx_initial_x", "tx_initial_y", *DEDUP_SORT_COLS[1:]])
-    )
+## Inference shards hold every copy of a transcript (one per overlapping patch / subset).
+## Deduplicating means sorting them, which polars cannot stream, so the whole table is
+## materialized (3-4x its size with the sort permutation and gathered columns). Copies of a
+## transcript share a tx_idx, so large inputs are first split into buckets by tx_idx and each
+## bucket is deduplicated on its own; the kept rows are identical, peak memory is ~1/n.
+DEDUP_ROWS_PER_BUCKET = 50_000_000
+DEDUP_MAX_BUCKETS = 256  # bucket files are open for writing at the same time
 
+
+def _dedup_transcripts(ldf: pl.LazyFrame) -> pl.LazyFrame:
+    """Keep the copy of each transcript from the patch whose center it is closest to,
+    with the same tie-breaking as inference."""
+    return ldf.sort(DEDUP_SORT_COLS).unique(subset="tx_idx", keep="first").drop(DEDUP_SORT_COLS[1:])
+
+
+def _remap_tx_columns(ldf: pl.LazyFrame, idx2genes: dict) -> pl.LazyFrame:
     ## Rename to be consistent with everything else
-    df = df.rename({"tx_idx": "transcript_id", "tx_x": "x", "tx_y": "y"})
+    ldf = ldf.rename({"tx_idx": "transcript_id", "tx_x": "x", "tx_y": "y"})
 
     ## Gene names: shards from newer inference carry them directly, which does not
     ## depend on any panel's numbering. Older shards only have indices into this
     ## slide's gene panel.
-    if "feature_name" in df.collect_schema().names():
-        df = df.with_columns(pl.col("feature_name").cast(pl.String))
+    if "feature_name" in ldf.collect_schema().names():
+        ldf = ldf.with_columns(pl.col("feature_name").cast(pl.String))
     else:
-        df = df.with_columns(
+        ldf = ldf.with_columns(
             pl.col("tx_gene_idx").replace_strict(idx2genes, default="None").alias("feature_name")
         )
 
     ## Noise call from the noise head at t=1
-    df = df.with_columns((pl.col("tx_noise_prob_1") > 0.5).alias("is_noise"))
+    return ldf.with_columns((pl.col("tx_noise_prob_1") > 0.5).alias("is_noise"))
 
-    ## Ship it
-    df.sink_parquet(output_path)
+
+def _split_by_tx_idx(
+    dataset: ds.Dataset, columns: list[str], n_buckets: int, bucket_dir: str
+) -> list[str]:
+    """Stream the shards once, writing each row to bucket ``tx_idx % n_buckets``."""
+    paths = [os.path.join(bucket_dir, f"bucket-{b:05d}.parquet") for b in range(n_buckets)]
+    writers: dict[int, pq.ParquetWriter] = {}
+    try:
+        for batch in dataset.to_batches(columns=columns, batch_size=1 << 20):
+            if batch.num_rows == 0:
+                continue
+            bucket = np.mod(batch.column("tx_idx").to_numpy(zero_copy_only=False), n_buckets)
+            order = np.argsort(bucket, kind="stable")
+            bounds = np.concatenate(([0], np.cumsum(np.bincount(bucket, minlength=n_buckets))))
+            batch = batch.take(order)
+            for b in np.flatnonzero(np.diff(bounds)):
+                part = batch.slice(bounds[b], bounds[b + 1] - bounds[b])
+                if b not in writers:
+                    writers[b] = pq.ParquetWriter(paths[b], batch.schema)
+                writers[b].write_batch(part)
+    finally:
+        for w in writers.values():
+            w.close()
+    return [paths[b] for b in sorted(writers)]
+
+
+def filter_unique_and_remap_tx(
+    input_path: str | list[str],
+    output_path: str,
+    idx2genes: dict,
+    rows_per_bucket: int = DEDUP_ROWS_PER_BUCKET,
+):
+    logger.info("filter_unique_and_remap_tx: deduplicating transcripts and remapping gene indices")
+
+    dataset = ds.dataset(input_path, format="parquet")
+    ## Initial positions are not needed downstream; never read them
+    columns = [c for c in dataset.schema.names if c not in ("tx_initial_x", "tx_initial_y")]
+    n_rows = dataset.count_rows()
+    n_buckets = min(DEDUP_MAX_BUCKETS, max(1, -(-n_rows // max(1, rows_per_bucket))))
+
+    if n_buckets == 1:
+        ldf = pl.scan_parquet(input_path).select(columns)
+        _remap_tx_columns(_dedup_transcripts(ldf), idx2genes).sink_parquet(output_path)
+        logger.info("filter_unique_and_remap_tx: done → %s", output_path)
+        return "Success!"
+
+    logger.info(
+        "filter_unique_and_remap_tx: %d rows, deduplicating in %d tx_idx buckets",
+        n_rows,
+        n_buckets,
+    )
+    bucket_dir = os.path.join(
+        os.path.dirname(os.path.abspath(output_path)), "dedup-buckets-" + uuid.uuid4().hex
+    )
+    os.makedirs(bucket_dir)
+    writer = None
+    try:
+        bucket_paths = _split_by_tx_idx(dataset, columns, n_buckets, bucket_dir)
+        for path in tqdm(bucket_paths, desc="dedup buckets"):
+            table = (
+                _remap_tx_columns(_dedup_transcripts(pl.scan_parquet(path)), idx2genes)
+                .collect()
+                .to_arrow()
+            )
+            os.remove(path)
+            if writer is None:
+                writer = pq.ParquetWriter(output_path, table.schema, compression="zstd")
+            writer.write_table(table)
+            del table
+    finally:
+        if writer is not None:
+            writer.close()
+        shutil.rmtree(bucket_dir, ignore_errors=True)
+
     logger.info("filter_unique_and_remap_tx: done → %s", output_path)
     return "Success!"
 

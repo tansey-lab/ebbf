@@ -7,6 +7,7 @@ import pyarrow.dataset as ds
 import pytest
 
 from ebbf.data.st_dataset import STDataset
+from ebbf.inference.infer import DEDUP_SORT_COLS
 from ebbf.inference.post_process import (
     calculate_tx_distances,
     ck_decode_cluster_id,
@@ -16,6 +17,7 @@ from ebbf.inference.post_process import (
     classify_clusters,
     compute_cluster_to_cell_mapping,
     double_grid_and_group,
+    filter_unique_and_remap_tx,
     map_clusters_to_cells,
     post_process_merge,
 )
@@ -499,3 +501,83 @@ def test_post_process_merge_outputs(tmp_path):
     assert (obs.loc["10", "x_centroid"], obs.loc["10", "y_centroid"]) == (0.0, 0.0)
     np.testing.assert_allclose(obs.loc["denovo_3", "x_centroid"], 5.2)
     assert adata.uns["denovo_tx_threshold"] == 3.0
+
+
+def _write_inference_shards(tmp_path, n_tx=5_000, n_shards=3, feature_names=False, seed=0):
+    """Inference-like shards: each transcript appears in 1-4 patches / subsets, with
+    exact distance ties so the patch / subset tie-breakers matter."""
+    rng = np.random.default_rng(seed)
+    copies = rng.integers(1, 5, n_tx)
+    tx_idx = np.repeat(np.arange(n_tx, dtype=np.int64) * 7 + 3, copies)  # sparse ids
+    n = len(tx_idx)
+    gene_idx = rng.integers(0, 5, n)
+    df = pl.DataFrame(
+        {
+            "tx_idx": tx_idx,
+            "tx_x": rng.normal(size=n),
+            "tx_y": rng.normal(size=n),
+            "tx_initial_x": rng.normal(size=n),
+            "tx_initial_y": rng.normal(size=n),
+            "tx_gene_idx": gene_idx,
+            "tx_dist": rng.integers(0, 3, n).astype(np.float32),
+            "patch_idx_0": rng.integers(0, 2, n),
+            "patch_idx_1": rng.integers(0, 2, n),
+            "patch_idx_2": rng.integers(0, 2, n),
+            "subset_idx": rng.integers(0, 50, n),
+            "tx_noise_prob_0": rng.random(n, dtype=np.float32),
+            "tx_noise_prob_1": rng.random(n, dtype=np.float32),
+        }
+    )
+    if feature_names:
+        df = df.with_columns(pl.format("G{}", pl.col("tx_gene_idx")).alias("feature_name"))
+    ## A transcript's copies must be distinguishable by the full sort key, as in inference
+    df = df.unique(subset=["tx_idx", *DEDUP_SORT_COLS[1:]], keep="first").sample(
+        fraction=1.0, shuffle=True, seed=seed
+    )
+    paths = []
+    for i, part in enumerate(np.array_split(np.arange(df.height), n_shards)):
+        paths.append(str(tmp_path / f"part-{i:04d}.parquet"))
+        df[part].write_parquet(paths[-1])
+    return paths, df
+
+
+class TestFilterUniqueAndRemapTx:
+    idx2genes = {i: f"g{i}" for i in range(5)}
+
+    def _reference(self, df):
+        return (
+            df.sort(DEDUP_SORT_COLS)
+            .unique(subset="tx_idx", keep="first")
+            .sort("tx_idx")
+            .select("tx_idx", "tx_x", "tx_y", "tx_dist")
+        )
+
+    @pytest.mark.parametrize("feature_names", [False, True])
+    @pytest.mark.parametrize("rows_per_bucket", [10**9, 2_000, 1])
+    def test_buckets_keep_the_same_copies(self, tmp_path, feature_names, rows_per_bucket):
+        paths, df = _write_inference_shards(tmp_path, feature_names=feature_names)
+        out = str(tmp_path / "out.parquet")
+        filter_unique_and_remap_tx(paths, out, self.idx2genes, rows_per_bucket=rows_per_bucket)
+        got = pl.read_parquet(out).sort("transcript_id")
+
+        ref = self._reference(df)
+        assert got.height == ref.height == df["tx_idx"].n_unique()
+        assert got["transcript_id"].to_list() == ref["tx_idx"].to_list()
+        for a, b in [("x", "tx_x"), ("y", "tx_y"), ("tx_dist", "tx_dist")]:
+            np.testing.assert_array_equal(got[a].to_numpy(), ref[b].to_numpy())
+        assert set(got.columns) >= {"transcript_id", "x", "y", "feature_name", "is_noise"}
+        assert not {"tx_initial_x", "tx_initial_y", *DEDUP_SORT_COLS[1:]} & set(got.columns)
+        prefix = "G" if feature_names else "g"
+        assert got["feature_name"].str.starts_with(prefix).all()
+
+    def test_bucketed_output_matches_single_pass(self, tmp_path):
+        paths, _ = _write_inference_shards(tmp_path, feature_names=True, seed=3)
+        one, many = str(tmp_path / "one.parquet"), str(tmp_path / "many.parquet")
+        filter_unique_and_remap_tx(paths, one, self.idx2genes, rows_per_bucket=10**9)
+        filter_unique_and_remap_tx(paths, many, self.idx2genes, rows_per_bucket=1_000)
+        a = pl.read_parquet(one).sort("transcript_id")
+        b = pl.read_parquet(many).sort("transcript_id")
+        assert a.schema == b.schema
+        assert a.equals(b)
+        ## bucket scratch files are cleaned up
+        assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("dedup-")) == []
