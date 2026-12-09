@@ -17,7 +17,7 @@ from tqdm import tqdm
 from ebbf.config import EBBFConfig
 from ebbf.data.data import instantiate_train_dataloader, instantiate_transcript_sampler
 from ebbf.data.patch import NuclearBatch
-from ebbf.model.model import has_legacy_nuc_embedding, instantiate_model
+from ebbf.model.model import compile_model, has_legacy_nuc_embedding, instantiate_model
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,9 @@ class Trainer:
         self.is_main_process = is_main_process
 
         model = model.to(device)
+        if config.train.get("compile", False):
+            logger.info("Compiling model forward pass with torch.compile (dynamic=True)")
+            compile_model(model)
         if is_distributed:
             self.model = DDP(model, device_ids=[device.index], find_unused_parameters=True)
         else:

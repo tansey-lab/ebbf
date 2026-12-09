@@ -162,6 +162,7 @@ def main():
         device=device,
         atol=config.infer.get("atol", 1e-5),
         rtol=config.infer.get("rtol", 1e-5),
+        compile=config.infer.get("compile", False),
     )
 
     # Run inference

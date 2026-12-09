@@ -49,6 +49,7 @@ train:
   grad_accum_steps: 2
   time_skew: 2.0 ## time will be drawn from Beta( time_skew, 1)
   wandb_enabled: true ## set to false to disable wandb metrics reporting
+  compile: false ## torch.compile the model forward pass
 
 infer:
   tx_fname: null
@@ -57,3 +58,4 @@ infer:
   atol: 1e-5
   rtol: 1e-5
   device: auto # device for inference (auto, cuda, or cpu)
+  compile: false # torch.compile the model forward pass

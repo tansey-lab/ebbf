@@ -193,6 +193,9 @@ class TrainConfig:
     noise_scale_factor: float = 1.0
     """Weight applied to the noise classification loss relative to the velocity loss."""
 
+    compile: bool = False
+    """Whether to torch.compile the model's forward pass (dynamic shapes)."""
+
 
 @dataclass
 class InferConfig:
@@ -215,6 +218,9 @@ class InferConfig:
 
     device: str = "auto"
     """Device for inference: 'auto', 'cuda', 'mps', or 'cpu'."""
+
+    compile: bool = False
+    """Whether to torch.compile the model's forward pass (dynamic shapes)."""
 
 
 @dataclass

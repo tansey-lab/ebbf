@@ -15,6 +15,7 @@ from tqdm import tqdm
 from ebbf.data.datasets import TxPatchDataset, tx_patch_collate_fn
 from ebbf.data.utils import ellipse_grid_indices
 from ebbf.model.ema import EMA
+from ebbf.model.model import compile_model
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class FlowInference:
         device: torch.device,
         atol: float = 1e-5,
         rtol: float = 1e-5,
+        compile: bool = False,
     ):
 
         self.patch_size = patch_size
@@ -38,6 +40,9 @@ class FlowInference:
             model = model.model
         self.model = model.to(device)
         self.model.train(False)
+        if compile:
+            logger.info("Compiling model forward pass with torch.compile (dynamic=True)")
+            compile_model(self.model)
 
         self.device = device
         self.atol = atol

@@ -261,7 +261,9 @@ def segmented_sum(data: torch.Tensor, seqlens: torch.Tensor):
     dtype = data.dtype
 
     # Assign each position in data to its segment index
-    segment_ids = torch.repeat_interleave(torch.arange(m, device=device), seqlens)
+    segment_ids = torch.repeat_interleave(
+        torch.arange(m, device=device), seqlens, output_size=data.shape[0]
+    )
 
     # Count True values per segment
     seq_sums: torch.Tensor = torch.zeros(m, dtype=dtype, device=device)

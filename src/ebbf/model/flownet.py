@@ -49,7 +49,9 @@ class GridEncoder(nn.Module):
         flat_idx = i * M + j  # shape: (S,)
 
         # build batch index per element using
-        batch_idx = torch.arange(B, device=device, dtype=torch.long).repeat_interleave(seqlens)
+        batch_idx = torch.arange(B, device=device, dtype=torch.long).repeat_interleave(
+            seqlens, output_size=xy.shape[0]
+        )
 
         # make global index across batches to scatter into single flattened axis
         global_flat_idx = batch_idx * (M * M) + flat_idx  # shape: (S,)
@@ -95,7 +97,9 @@ class GridEncoder(nn.Module):
         w11 = wx * wy
 
         # batch indices per point
-        batch_idx = torch.repeat_interleave(torch.arange(B, device=device), seqlens)
+        batch_idx = torch.repeat_interleave(
+            torch.arange(B, device=device), seqlens, output_size=xy.shape[0]
+        )
 
         # flatten output grid
         out = torch.zeros(B * M * M, k, device=device, dtype=dtype)
@@ -158,7 +162,9 @@ class GridDecoder(nn.Module):
         device = X.device
 
         # cumulative seqlens -> batch ids
-        batch_idx = torch.repeat_interleave(torch.arange(B, device=device), seqlens)
+        batch_idx = torch.repeat_interleave(
+            torch.arange(B, device=device), seqlens, output_size=xy.shape[0]
+        )
 
         # map to fractional grid coords
         grid_coords = (xy + L) * (M - 1) / (2 * L)

@@ -36,6 +36,19 @@ def load_model_state(model: torch.nn.Module, state_dict: dict, nuc_embedding_ind
     model.load_state_dict(state_dict)
 
 
+def compile_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Compile the flow network's forward pass in place.
+
+    Uses ``nn.Module.compile`` rather than ``torch.compile(model)`` so the module is not
+    wrapped and state_dict keys (checkpoints) are unchanged. An EMA wrapper is unwrapped so
+    only the network's forward is compiled. Batches are ragged (the transcript count varies
+    per batch), so shapes are marked dynamic to avoid a recompile per batch.
+    """
+    inner = model.model if isinstance(model, EMA) else model
+    inner.compile(dynamic=True)
+    return model
+
+
 def instantiate_model(
     config: EBBFConfig,
     device: torch.device | str = "cpu",
