@@ -302,12 +302,12 @@ class UNetBlock(torch.nn.Module):
                 .reshape(x.shape[0] * self.num_heads, x.shape[1] // self.num_heads, 3, -1)
                 .unbind(2)
             )
-            ## softmax(q^T k / sqrt(c)) v over (n, c, L) tensors; SDPA wants (n, L, c) and
+            ## softmax(q^T k / sqrt(c)) v over (n, c, L) tensors. SDPA wants (n, L, c) and
             ## dispatches to a fused (flash / memory-efficient) kernel instead of
-            ## materialising the L x L attention matrix.
-            a = F.scaled_dot_product_attention(
-                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-            ).transpose(1, 2)
+            ## materialising the L x L attention matrix. The fused kernels need the last
+            ## dimension contiguous, otherwise SDPA silently falls back to the slow math path.
+            q, k, v = (y.transpose(1, 2).contiguous() for y in (q, k, v))
+            a = F.scaled_dot_product_attention(q, k, v).transpose(1, 2)
             x = self.proj(a.reshape(*x.shape)).add_(x)
             x = x * self.skip_scale
         return x
