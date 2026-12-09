@@ -75,8 +75,14 @@ class FlowInference:
             )
             kwargs = self._model_kwargs(batch)
 
+            ## The solver's first evaluation is f(t=0, x0), exactly the input of the t=0
+            ## noise-head pass, so keep its noise logit instead of re-running the model.
+            noise_logit_0 = []
+
             def ode_func(t, tx_pos_t: torch.Tensor):
                 pred = self.model(tx_pos=tx_pos_t, t=torch.atleast_1d(t), **kwargs)
+                if not noise_logit_0 and pred.shape[1] > 2:
+                    noise_logit_0.append(pred[:, 2])
                 return pred[:, :2]  ## velocity only; ignore noise logit during integration
 
             time_grid = torch.linspace(
@@ -101,9 +107,15 @@ class FlowInference:
             dist = torch.sum(torch.square(tx_pos[0] - patch_center), dim=-1)
 
             ## Evaluate noise head at t=0 and t=1 to get noise probabilities
-            pred_0 = self.model(tx_pos=x[0], t=torch.tensor([0.0], device=self.device), **kwargs)
+            if noise_logit_0:
+                logit_0 = noise_logit_0[0]
+            else:
+                pred_0 = self.model(
+                    tx_pos=x[0], t=torch.tensor([0.0], device=self.device), **kwargs
+                )
+                logit_0 = pred_0[:, 2]
             pred_1 = self.model(tx_pos=x[-1], t=torch.tensor([1.0], device=self.device), **kwargs)
-            noise_logits = torch.stack([pred_0[:, 2], pred_1[:, 2]], dim=0)  ## (2, S)
+            noise_logits = torch.stack([logit_0, pred_1[:, 2]], dim=0)  ## (2, S)
 
             return {
                 "tx_idx": batch["tx_idx"],
