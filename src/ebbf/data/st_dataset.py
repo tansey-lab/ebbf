@@ -232,7 +232,7 @@ def _compute_gene_counts(
     n_rows = points_dataset.count_rows(filter=(ds.field("is_gene")))
 
     if num_workers is None:
-        num_workers = get_num_cpus() // 2
+        num_workers = max(1, get_num_cpus() // 2)
 
     n_nucs = len(cell_id2idx)
     n_genes = len(gene2idx)
@@ -421,7 +421,7 @@ def build_stdataset(
         points_dataset,
         cell_id2idx,
         gene2idx,
-        num_workers=(num_workers // 2),
+        num_workers=max(1, num_workers // 2),
     )
 
     ## Tile each tissue region with boxes (one region per polygon part)
