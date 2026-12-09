@@ -1,11 +1,18 @@
 """Tests for the datasets module, particularly patch sampling behavior."""
 
+import pickle
+from types import SimpleNamespace
+
 import numpy as np
+import pyarrow as pa
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 import pytest
 import torch
 from scipy.sparse import csr_array
 
-from ebbf.data.datasets import NuclearPatchDataset
+from ebbf.data import datasets
+from ebbf.data.datasets import NuclearPatchDataset, TxPatchDataset
 from ebbf.data.utils import RTree
 
 
@@ -235,3 +242,164 @@ class TestSparseDataset:
 
         assert patch is not None
         assert patch["nuc2xy"].shape[0] >= sparse_dataset.min_nucs
+
+
+class _CountingDataset:
+    """Count the filters run against a pyarrow dataset"""
+
+    def __init__(self, dataset: ds.Dataset):
+        self.dataset = dataset
+        self.expressions: list[ds.Expression] = []
+
+    @property
+    def n_filters(self) -> int:
+        return len(self.expressions)
+
+    def filter(self, expression: ds.Expression) -> ds.Dataset:
+        self.expressions.append(expression)
+        return self.dataset.filter(expression)
+
+
+class TestTxPatchDataset:
+    """Tests for TxPatchDataset transcript loading."""
+
+    GENES = np.array(["A", "B", "C"])
+    BOXES = np.array([[0.0, 0.0, 200.0, 200.0], [250.0, 100.0, 450.0, 300.0]])
+
+    @pytest.fixture
+    def tx_dataset(self, tmp_path) -> ds.Dataset:
+        rng = np.random.default_rng(0)
+        n = 20_000
+        table = pa.table(
+            {
+                "transcript_id": np.arange(n, dtype=np.uint64),
+                "x_location": rng.uniform(0, 500, n).astype(np.float32),
+                "y_location": rng.uniform(0, 500, n).astype(np.float32),
+                "feature_name": rng.choice(self.GENES, n),
+                "is_gene": rng.uniform(size=n) > 0.1,
+            }
+        )
+        path = tmp_path / "transcripts.parquet"
+        pq.write_table(table, path, row_group_size=1_000)
+        return ds.dataset(path, format="parquet")
+
+    def _make(self, tx_dataset) -> TxPatchDataset:
+        ## Nuclei on a 20 um grid so that every patch has nuclei and is yielded
+        grid = np.arange(0.0, 501.0, 20.0)
+        nuc_xy = np.stack(np.meshgrid(grid, grid), axis=-1).reshape(-1, 2)
+        return TxPatchDataset(
+            boxes=self.BOXES,
+            tx_dataset=tx_dataset,
+            nuc_xy=nuc_xy,
+            genes=self.GENES,
+            patch_size=100.0,
+            patch_padding=100.0,
+            overlap=20.0,
+            max_tx=1_000_000,
+            x_col="x_location",
+            y_col="y_location",
+        )
+
+    @pytest.mark.parametrize("boxes_per_scan", [1, 32])
+    def test_patches_get_the_rows_of_a_full_file_filter(
+        self, tx_dataset, monkeypatch, boxes_per_scan
+    ):
+        """Each patch gets the rows, in file order, that filtering the whole file selects"""
+        monkeypatch.setattr(datasets, "BOXES_PER_SCAN", boxes_per_scan)
+        dataset = self._make(tx_dataset)
+        elements = {tuple(e["patch_indices"][0].tolist()): e for e in dataset}
+        assert len(elements) == len(dataset)
+
+        for box_idx, patch_i, patch_j in dataset.patch_coords:
+            ## Patch bounds as the dataset defines them; the last patches of a
+            ## box extend past the box edge
+            xmin, xmax, ymin, ymax = dataset._get_patch_bounds(box_idx, patch_i, patch_j)
+            expected = tx_dataset.filter(
+                ds.field("is_gene")
+                & (ds.field("x_location") >= xmin)
+                & (ds.field("y_location") >= ymin)
+                & (ds.field("x_location") <= xmax)
+                & (ds.field("y_location") <= ymax)
+            ).to_table()
+            element = elements[(box_idx, patch_i, patch_j)]
+            np.testing.assert_array_equal(
+                element["tx_idx"].numpy(), expected["transcript_id"].to_numpy().astype(np.int64)
+            )
+            gene_idx = {g: i for i, g in enumerate(self.GENES)}
+            np.testing.assert_array_equal(
+                element["tx_gene_idx"].numpy(),
+                [gene_idx[g] for g in expected["feature_name"].to_pylist()],
+            )
+
+    @pytest.mark.parametrize(("boxes_per_scan", "n_scans"), [(1, 2), (32, 1)])
+    def test_scans_the_transcript_file_once_per_group_of_boxes(
+        self, tx_dataset, monkeypatch, boxes_per_scan, n_scans
+    ):
+        monkeypatch.setattr(datasets, "BOXES_PER_SCAN", boxes_per_scan)
+        counting = _CountingDataset(tx_dataset)
+        dataset = self._make(counting)
+        n_elements = sum(1 for _ in dataset)
+        assert n_elements == len(dataset) > len(self.BOXES)
+        assert counting.n_filters == n_scans
+
+    def test_pickles_after_iteration(self, tx_dataset):
+        """A DataLoader that spawns workers pickles the dataset, possibly after a pass"""
+        dataset = self._make(tx_dataset)
+        first = [e["tx_idx"] for e in dataset]
+        again = [e["tx_idx"] for e in pickle.loads(pickle.dumps(dataset))]
+        assert len(first) == len(again)
+        assert all(torch.equal(a, b) for a, b in zip(first, again))
+
+    def test_pickle_drops_the_transcript_cache(self, tx_dataset):
+        """DataLoader workers get a dataset without the parent's cached transcripts"""
+        dataset = self._make(tx_dataset)
+        sum(1 for _ in dataset)
+        assert dataset._cached_box_tx
+        assert pickle.loads(pickle.dumps(dataset))._cached_box_tx == {}
+        assert dataset._cached_box_tx
+
+    def test_scan_keeps_only_rows_inside_the_boxes(self, tx_dataset):
+        """Rows between boxes, inside their joint bounding box, are not loaded"""
+        counting = _CountingDataset(tx_dataset)
+        dataset = self._make(counting)
+        sum(1 for _ in dataset)
+        (expression,) = counting.expressions
+        loaded = tx_dataset.filter(expression).to_table()
+
+        table = tx_dataset.to_table()
+        x = table["x_location"].to_numpy()
+        y = table["y_location"].to_numpy()
+        in_any_box = np.zeros(len(table), dtype=bool)
+        for box_idx in range(len(self.BOXES)):
+            xmin, xmax, ymin, ymax = dataset._box_bounds(box_idx)
+            in_any_box |= (x >= xmin) & (x <= xmax) & (y >= ymin) & (y <= ymax)
+        expected = table.filter(pa.array(in_any_box & table["is_gene"].to_numpy()))
+        np.testing.assert_array_equal(
+            loaded["transcript_id"].to_numpy(), expected["transcript_id"].to_numpy()
+        )
+        ## The boxes' joint bounding box holds rows outside both boxes
+        xmins, xmaxs, ymins, ymaxs = zip(*(dataset._box_bounds(b) for b in range(2)))
+        in_bbox = (x >= min(xmins)) & (x <= max(xmaxs)) & (y >= min(ymins)) & (y <= max(ymaxs))
+        assert (in_bbox & ~in_any_box).any()
+
+    @pytest.mark.parametrize("worker_id", [0, 1])
+    def test_dataloader_workers_load_only_their_boxes(self, tx_dataset, monkeypatch, worker_id):
+        """Each worker's patches here are one box; it scans and holds only that box"""
+        expected = {tuple(e["patch_indices"][0].tolist()): e for e in self._make(tx_dataset)}
+
+        monkeypatch.setattr(
+            torch.utils.data,
+            "get_worker_info",
+            lambda: SimpleNamespace(id=worker_id, num_workers=len(self.BOXES)),
+        )
+        counting = _CountingDataset(tx_dataset)
+        dataset = self._make(counting)
+        elements = list(dataset)
+
+        assert {e["patch_indices"][0, 0].item() for e in elements} == {worker_id}
+        assert counting.n_filters == 1
+        assert set(dataset._cached_box_tx) == {worker_id}
+        for e in elements:
+            assert torch.equal(
+                e["tx_idx"], expected[tuple(e["patch_indices"][0].tolist())]["tx_idx"]
+            )
