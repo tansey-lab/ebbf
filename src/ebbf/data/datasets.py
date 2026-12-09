@@ -294,7 +294,7 @@ class TxPatchDataset(IterableDataset):
         ## boxes this process iterates over (see _set_scan_boxes), so DataLoader
         ## workers do not load each other's boxes.
         self._tx_columns = ["transcript_id", self.x_col, self.y_col, "feature_name"]
-        self._cached_box_tx: dict[int, pa.Table] = {}
+        self._cached_box_tx: dict[int, _TranscriptIndex] = {}
         self._set_scan_boxes(self.patch_coords)
 
     def __len__(self):
@@ -326,11 +326,11 @@ class TxPatchDataset(IterableDataset):
         _, xmax, _, ymax = self._get_patch_bounds(box_idx, nx_patches - 1, ny_patches - 1)
         return xmin, xmax, ymin, ymax
 
-    def _box_transcripts(self, box_idx: int) -> pa.Table:
-        """Get the gene transcripts covering every patch of a box"""
-        ## Each filter keeps file order and the bounds nest (group, box, patch),
-        ## so a patch's filter selects the same rows, in the same order, as a
-        ## filter over the full transcript file.
+    def _box_transcripts(self, box_idx: int) -> "_TranscriptIndex":
+        """Get the gene transcripts covering every patch of a box, indexed for patch queries"""
+        ## The scan keeps file order and the bounds nest (group, box, patch), so a patch
+        ## query selects the same rows, in the same order, as a filter over the full
+        ## transcript file.
         if box_idx not in self._cached_box_tx:
             pos = self._scan_box_pos.get(box_idx)
             if pos is None:
@@ -352,9 +352,17 @@ class TxPatchDataset(IterableDataset):
                 & self._bounds_filter(min(xmins), max(xmaxs), min(ymins), max(ymaxs))
                 & in_any_box
             ).to_table(self._tx_columns)
-            self._cached_box_tx = {
-                b: group_tx.filter(self._bounds_filter(*bounds)) for b, bounds in box_bounds.items()
-            }
+            ## One index serves every box of the group
+            index = _TranscriptIndex(
+                group_tx,
+                x_col=self.x_col,
+                y_col=self.y_col,
+                ymin=min(ymins),
+                gene2idx=self.gene2idx,
+                out_gene2idx=self.out_gene2idx,
+                bin_height=self.step_size,
+            )
+            self._cached_box_tx = {b: index for b in group}
         return self._cached_box_tx[box_idx]
 
     def _get_patch_bounds(
@@ -384,63 +392,39 @@ class TxPatchDataset(IterableDataset):
         )
         res["patch_indices"] = torch.tensor([[box_idx, patch_i, patch_j]], dtype=torch.int64)
 
-        # Get the transcript info
-        patch_table = self._box_transcripts(box_idx).filter(
-            self._bounds_filter(xmin, xmax, ymin, ymax)
-        )
-
-        res["tx_xy"] = torch.from_numpy(
-            np.stack(
-                (
-                    patch_table[self.x_col].to_numpy(),
-                    patch_table[self.y_col].to_numpy(),
-                ),
-                axis=1,
-            )
-        ).float()
-        n_tx = res["tx_xy"].shape[0]
+        # Get the transcript info (rows in file order, as a filter of the file returns them)
+        index = self._box_transcripts(box_idx)
+        patch = index.query(xmin, xmax, ymin, ymax)
+        n_tx = patch["transcript_id"].shape[0]
 
         ## No transcripts here, we create an empty element
         if n_tx == 0:
             return
 
-        ## Map genes to model indices. Genes outside the model's panel (possible when the
-        ## model was trained on other slides) are dropped and left unassigned, like
-        ## non-gene control transcripts.
-        feature_names = patch_table["feature_name"].to_numpy().astype(str)
-        gene_idx = np.fromiter(
-            (self.gene2idx.get(g, -1) for g in feature_names),
-            dtype=np.int64,
-            count=feature_names.shape[0],
-        )
+        ## Genes outside the model's panel (possible when the model was trained on other
+        ## slides) are dropped and left unassigned, like non-gene control transcripts.
+        gene_idx = patch["gene_idx"]
         known = gene_idx >= 0
         if not known.all():
             if not self._warned_unknown_genes:
                 logger.warning(
                     "Dropping transcripts of genes not in the model's gene panel "
                     "(e.g. %s); further drops are not logged.",
-                    sorted(str(g) for g in set(feature_names[~known]))[:20],
+                    index.unknown_gene_names()[:20],
                 )
                 self._warned_unknown_genes = True
-            res["tx_xy"] = res["tx_xy"][torch.from_numpy(known)]
-            patch_table = patch_table.filter(pa.array(known))
-            gene_idx = gene_idx[known]
-            n_tx = res["tx_xy"].shape[0]
+            patch = {k: v[known] for k, v in patch.items()}
+            gene_idx = patch["gene_idx"]
+            n_tx = gene_idx.shape[0]
             if n_tx == 0:
                 return
 
+        res["tx_xy"] = torch.from_numpy(np.stack((patch["x"], patch["y"]), axis=1)).float()
         res["tx_gene_idx"] = torch.from_numpy(gene_idx).long()
         if self.out_gene2idx is not None:
-            names = feature_names[known] if not known.all() else feature_names
-            res["tx_out_gene_idx"] = torch.from_numpy(
-                np.fromiter(
-                    (self.out_gene2idx.get(g, -1) for g in names),
-                    dtype=np.int64,
-                    count=names.shape[0],
-                )
-            ).long()
+            res["tx_out_gene_idx"] = torch.from_numpy(patch["out_gene_idx"]).long()
         res["tx_nuc_idx"] = torch.from_numpy(np.full((n_tx,), fill_value=-1, dtype=np.int64)).long()
-        res["tx_idx"] = torch.from_numpy(patch_table["transcript_id"].to_numpy().copy()).long()
+        res["tx_idx"] = torch.from_numpy(patch["transcript_id"]).long()
 
         ## Get nuclei info
         pad = self.patch_padding
@@ -532,6 +516,81 @@ class TxPatchDataset(IterableDataset):
             for element in self._generate_subsets_for_patch(box_idx, patch_i, patch_j):
                 if (element["n_tx"] > 0) and (element["n_nuc"] > 0):
                     yield element
+
+
+class _TranscriptIndex:
+    """A group's gene transcripts, sorted once for fast patch queries.
+
+    A patch used to be selected by an Arrow filter over every row of its group and its
+    genes mapped one transcript at a time in Python. Here rows are sorted by (y bin, x)
+    once: a patch query is a binary search per y bin it overlaps plus an exact bounds
+    check, and genes are mapped through the table's dictionary of distinct names.
+    Queries return rows in table (file) order with the same inclusive bounds as the
+    Arrow filter, so patch contents, the seeded shuffle and the subsets are unchanged.
+    """
+
+    def __init__(
+        self,
+        table: pa.Table,
+        x_col: str,
+        y_col: str,
+        ymin: float,
+        gene2idx: dict[str, int],
+        out_gene2idx: dict[str, int] | None,
+        bin_height: float,
+    ):
+        names = table["feature_name"].combine_chunks()
+        if not pa.types.is_dictionary(names.type):
+            names = names.dictionary_encode()
+        dictionary = np.asarray(names.dictionary.to_pylist(), dtype=object).astype(str)
+        codes = names.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+        gene_lut = np.array([gene2idx.get(g, -1) for g in dictionary], dtype=np.int64)
+        self._unknown = sorted(str(g) for g in dictionary[gene_lut < 0])
+
+        x = table[x_col].to_numpy()
+        y = table[y_col].to_numpy()
+        ## Bounds checks in float64, as Arrow's filter promotes float32 coordinates
+        ## (numpy would compare a float32 array with a Python float in float32)
+        x64 = x.astype(np.float64)
+        self._y64 = y.astype(np.float64)
+
+        self.ymin = float(ymin)
+        self.bin_height = float(bin_height)
+        ybin = np.floor((self._y64 - self.ymin) / self.bin_height).astype(np.int64)
+        order = np.lexsort((x64, ybin))  ## sort by y bin, then x
+        self._order = order  ## sorted position -> row
+        self._x_sorted = x64[order]
+        n_bins = int(ybin.max()) + 1 if len(ybin) else 0
+        self._bin_starts = np.searchsorted(ybin[order], np.arange(n_bins + 1))
+
+        self.cols = {
+            "transcript_id": table["transcript_id"].to_numpy(),
+            "x": x,
+            "y": y,
+            "gene_idx": gene_lut[codes],
+        }
+        if out_gene2idx is not None:
+            out_lut = np.array([out_gene2idx.get(g, -1) for g in dictionary], dtype=np.int64)
+            self.cols["out_gene_idx"] = out_lut[codes]
+
+    def unknown_gene_names(self) -> list[str]:
+        return self._unknown
+
+    def query(self, xmin: float, xmax: float, ymin: float, ymax: float) -> dict[str, np.ndarray]:
+        n_bins = len(self._bin_starts) - 1
+        b0 = max(int(np.floor((ymin - self.ymin) / self.bin_height)), 0)
+        b1 = min(int(np.floor((ymax - self.ymin) / self.bin_height)), n_bins - 1)
+        pieces = []
+        for b in range(b0, b1 + 1):
+            lo, hi = self._bin_starts[b], self._bin_starts[b + 1]
+            xs = self._x_sorted[lo:hi]
+            i0 = lo + np.searchsorted(xs, xmin, side="left")
+            i1 = lo + np.searchsorted(xs, xmax, side="right")
+            pieces.append(self._order[i0:i1])
+        rows = np.concatenate(pieces) if pieces else np.empty(0, dtype=np.int64)
+        y = self._y64[rows]
+        rows = np.sort(rows[(y >= ymin) & (y <= ymax)])  ## back to file order
+        return {k: v[rows] for k, v in self.cols.items()}
 
 
 def tx_patch_collate_fn(batch: list[dict]):
