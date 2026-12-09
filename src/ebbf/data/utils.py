@@ -106,6 +106,20 @@ class TorchCSR:
             self.data = self.data.to(device)
 
     def slice_rows_sequence(self, idx: torch.Tensor):
+        if not idx.is_cuda:
+            ## On the CPU (DataLoader workers) concatenating the row slices is several
+            ## times faster than the vectorized gather below, which builds three
+            ## index tensors as long as the output (rows have thousands of entries on
+            ## whole-transcriptome panels).
+            starts = self.indptr[idx]
+            ends = self.indptr[idx + 1]
+            spans = list(zip(starts.tolist(), ends.tolist()))
+            if not spans:
+                return (self.indices[:0], self.data[:0], ends - starts)
+            indices_out = torch.cat([self.indices[s:e] for s, e in spans])
+            data_out = torch.cat([self.data[s:e] for s, e in spans])
+            return (indices_out, data_out, ends - starts)
+
         # 1. Compute each span’s start, end, and length
         starts = self.indptr[idx]  # (M,)
         ends = self.indptr[idx + 1]  # (M,)
