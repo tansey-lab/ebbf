@@ -59,8 +59,19 @@ Choose how software is provided with `-profile`, and combine profiles with comma
 Each sample skips the steps its samplesheet row, or the matching parameter, already provides.
 
 - **`preprocess_dir`** reuses `stdata.npz` and `transcripts.parquet`. Point it at a sample's `results/<sample>/preprocess/` folder from an earlier run.
-- **`model_weights`** skips training and runs inference with the given checkpoint. With `--resume_training true`, training continues from it instead. Weights trained on one sample can be applied to another sample with the same gene panel.
+- **`model_weights`** skips training and runs inference with the given checkpoint. With `--resume_training true`, training continues from it instead. Checkpoints store the gene panel they were trained on, so weights can be applied to any sample: genes the model never saw are left unassigned, like control probes.
 - **`inference_results`** skips training and inference. The pipeline looks for `part-*.parquet` shards in `<inference_results>/<sample>/` first, then in `<inference_results>/` itself. Preprocessing still runs unless `preprocess_dir` is also given, because post-processing needs its outputs.
+
+## Joint training
+
+By default each sample trains its own model. With `--joint_training true`, the pipeline trains one model on every sample in the samplesheet and uses it for all of them. Each sample is still preprocessed separately and in parallel. Inference and post-processing also stay per sample.
+
+- Each training patch comes from a randomly chosen sample. `--dataset_weighting` sets the odds: `area` (default) by tissue area, which is the same as sampling uniformly over all the pooled tissue; `nuclei` by nucleus count; `uniform` gives every sample the same share.
+- The model learns the union of the samples' gene panels, and each sample's genes are mapped onto it.
+- Training starts once every sample is preprocessed. It uses one task named `joint_model`, so its outputs go to `<outdir>/joint_model/train/` and its checkpoint to `<outdir>/checkpoints/joint_model/`. No sample may be called `joint_model`.
+- The training set is the whole samplesheet, including samples whose row supplies `model_weights` or `inference_results`. Handing finished work back on a later run therefore never retrains the joint model. Adding or removing a sample does.
+- To skip training and reuse a finished joint model, pass its checkpoint as `--model_weights`, e.g. `<outdir>/joint_model/train/model_output/chkpoint.pt`. With `--resume_training true` the joint model continues from it instead. Every gene in the samples must be in that checkpoint's panel.
+- `--train_gpus` and the training resources apply to the joint task as they do to per-sample training. Training on several samples needs more memory, roughly the sum of their `stdata.npz` sizes.
 
 ## Resuming
 
@@ -74,6 +85,9 @@ Training also copies its checkpoint to `<outdir>/checkpoints/<sample>/` after ev
 | ------------------------- | ------- | ------------------------------------------------------------------------------------------- |
 | `--n_infer_workers`       | 16      | Inference tasks per sample. Each takes an equal share of the sample's boxes and needs a GPU |
 | `--n_postprocess_workers` | 4       | Tasks per sample that map clusters onto nuclei                                              |
+| `--train_gpus`            | 1       | GPUs per training task. Above 1, training uses DistributedDataParallel on one node          |
+
+With `--train_gpus` above 1, `--batch_size` applies to each GPU, so the effective batch is `batch_size × train_gpus × grad_accum_steps`, and each epoch's patches are split across the GPUs. Inference always uses one GPU per task. The GPUs coordinate through a uniquely named file in the task's temp directory (`$TMPDIR`); set `EBBF_DDP_RDZV_DIR` to put it somewhere else.
 
 Each sample moves on to post-processing as soon as its own inference tasks finish, without waiting for other samples.
 
@@ -88,6 +102,8 @@ Each sample moves on to post-processing as soon as its own inference tasks finis
 | `--tissue_boundaries` |         | Shapefile, GeoJSON or GeoParquet of tissue polygons, used for every sample. Without it, each sample's tissue is found by DBSCAN on its nucleus centroids |
 | `--model_weights`     |         | Checkpoint for samples without their own                                                                                                                 |
 | `--resume_training`   | false   | Continue training from `--model_weights` instead of skipping training                                                                                    |
+| `--joint_training`    | false   | Train one model on every sample in the samplesheet instead of one per sample. See [Joint training](#joint-training)                                      |
+| `--dataset_weighting` | `area`  | With `--joint_training`, how each training patch's sample is chosen: `area`, `nuclei` or `uniform`                                                       |
 | `--preprocess_dir`    |         | Preprocessing outputs for samples without their own                                                                                                      |
 | `--inference_results` |         | Inference shards for samples without their own                                                                                                           |
 | `--conda_env_path`    |         | Existing conda environment for the `conda` profile                                                                                                       |
@@ -124,7 +140,7 @@ The model and training settings are named after their keys in the EBB&Flow confi
 | `--grad_accum_steps`                                  | 2            | `train.grad_accum_steps`                                          |
 | `--time_skew`                                         | 2.0          | `train.time_skew`                                                 |
 | `--noise_scale_factor`                                | 1.0          | `train.noise_scale_factor`                                        |
-| `--train_num_workers`                                 | 0            | `train.num_workers`                                               |
+| `--train_num_workers`                                 | 8            | `train.num_workers`, per GPU. Training requests `train_gpus × (train_num_workers + 2)` cpus |
 | `--wandb_enabled`                                     | false        | `train.wandb_enabled`. Pass the key with `--wandb_api_key`        |
 | `--infer_device`                                      | `auto`       | `infer.device`: `auto`, `cuda`, `mps` or `cpu`                    |
 | `--infer_atol`, `--infer_rtol`                        | 1e-5, 1e-5   | `infer.atol`, `infer.rtol`                                        |
@@ -151,7 +167,7 @@ process {
 
 ## Running on a cluster
 
-Training and inference tasks carry the `process_gpu` label, which requests one GPU whenever the executor is not `local`. On SLURM, that label also sets the MSKCC GPU partitions and node constraint. On another SLURM cluster, override them in a custom config.
+Training and inference tasks carry the `process_gpu` label, which requests GPUs whenever the executor is not `local`: `--train_gpus` for training and one for each inference task. On SLURM, that label also sets the MSKCC GPU partitions and node constraint. On another SLURM cluster, override them in a custom config. A `clusterOptions` override replaces the `--gres` request too, so keep `--train_gpus` in step with it.
 
 ```groovy
 process {
@@ -169,7 +185,7 @@ Pass a config file with `-c` to change resources, executors or module arguments.
 
 ```groovy
 process {
-    withName: 'EBBF_TRAIN' {
+    withName: 'EBBF_TRAIN|EBBF_TRAIN_JOINT' {
         memory = 64.GB
         time   = 72.h
     }

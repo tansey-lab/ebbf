@@ -1,15 +1,16 @@
-process EBBF_TRAIN {
-    tag "$meta.id"
-    label 'process_high'
-    label 'process_gpu'
+// Shared by EBBF_TRAIN (one sample) and EBBF_TRAIN_JOINT (one model over every sample):
+// both render their script through trainScript().
+//
+// Nextflow hashes a process's script source and the values it references, so editing
+// trainScript() re-runs training on `-resume` (resuming from the persistent checkpoint)
+// and then all downstream inference. To reuse finished weights after such a change, set
+// `model_weights` (samplesheet column or --model_weights) without --resume_training,
+// which skips training.
 
-    errorStrategy 'retry'
-    maxRetries 10
-
-    // Stage checkpoint from persistent location before task starts (for retries)
-    beforeScript {
-        """
-        CKPT_SRC='${params.outdir}/checkpoints/${meta.id}/chkpoint.pt'
+// Stage the persistent checkpoint of training run `id` before a task starts (retries).
+def stageCheckpointScript(String id) {
+    """
+        CKPT_SRC='${params.outdir}/checkpoints/${id}/chkpoint.pt'
         if [ -f "\$CKPT_SRC" ]; then
             # A checkpoint half-written by a preempted/killed attempt is a truncated
             # zip with no End-of-Central-Directory record (PK\\x05\\x06). torch.load
@@ -27,31 +28,25 @@ process EBBF_TRAIN {
             fi
         fi
         """
-    }
+}
 
-    // Save checkpoint to persistent location after each attempt (runs even on failure).
-    // Write to a temp file then atomically rename so an interrupted copy can never
-    // leave a truncated checkpoint behind (which would poison every future retry).
-    afterScript {
-        """
-        CKPT_DIR='${params.outdir}/checkpoints/${meta.id}'
+// Save the checkpoint to its persistent location after each attempt (runs even on
+// failure). Writes to a temp file then atomically renames, so an interrupted copy can
+// never leave a truncated checkpoint behind (which would poison every future retry).
+def saveCheckpointScript(String id) {
+    """
+        CKPT_DIR='${params.outdir}/checkpoints/${id}'
         mkdir -p "\$CKPT_DIR"
         if [ -f model_output/chkpoint.pt ]; then
             cp model_output/chkpoint.pt "\$CKPT_DIR/.chkpoint.pt.tmp" && mv -f "\$CKPT_DIR/.chkpoint.pt.tmp" "\$CKPT_DIR/chkpoint.pt"
             echo "Saved checkpoint to persistent location"
         fi
         """
-    }
+}
 
-    input:
-    tuple val(meta), path(dataset)
-
-    output:
-    tuple val(meta), path("model_output"), emit: model
-    tuple val(meta), path("model_output/chkpoint.pt"), emit: weights
-    path "versions.yml"                  , emit: versions
-
-    script:
+// meta.id names the training run (wandb id, checkpoint dir); dataset_args is the
+// space-separated list of STDataset files handed to `ebbf-train --dataset`.
+def trainScript(Map meta, String dataset_args, String process_name) {
     def attn_res = params.attn_resolutions.tokenize(',').collect { v -> v.trim() as int }
     def chan_mult = params.channel_mult.tokenize(',').collect { v -> v.trim() as int }
     def wandb_key = params.wandb_api_key ?: ''
@@ -59,7 +54,7 @@ process EBBF_TRAIN {
     // Stable, deterministic run id derived from the output dir basename + sample.
     // Must NOT vary between runs: Nextflow folds the resolved script text into the
     // task hash, so a per-run-random value (e.g. workflow.runName) would change the
-    // hash on every `-resume` and force EBBF_TRAIN to re-execute — which rewrites
+    // hash on every `-resume` and force training to re-execute — which rewrites
     // chkpoint.pt and needlessly invalidates all downstream inference.
     def run_id = "${file(params.outdir).name}_${meta.id}"
     """
@@ -86,6 +81,7 @@ data:
   patch_padding: ${params.patch_padding}
   max_tx: ${params.max_tx}
   dataset_size: ${params.dataset_size}
+  dataset_weighting: ${params.dataset_weighting}
   min_nucs: ${params.min_nucs}
   min_tx_factor: ${params.min_tx_factor}
   max_tx_factor: ${params.max_tx_factor}
@@ -152,11 +148,63 @@ EOFCONFIG
     export WANDB_RUN_ID="${run_id}"
     export WANDB_RESUME="allow"
 
-    ebbf-train --config train_config.yaml --dataset ${dataset} --output_dir model_output \$RESUME_FLAG
+    ebbf-train --config train_config.yaml --dataset ${dataset_args} --output_dir model_output \$RESUME_FLAG
 
     cat <<-END_VERSIONS > versions.yml
-"${task.process}":
+"${process_name}":
     ebbf: \$(python -c "import ebbf; print(ebbf.__version__)" 2>/dev/null || echo "1.0.0")
 END_VERSIONS
     """
+}
+
+process EBBF_TRAIN {
+    tag "$meta.id"
+    label 'process_high'
+    label 'process_gpu'
+
+    errorStrategy 'retry'
+    maxRetries 10
+
+    // Stage the checkpoint left by a previous attempt (for retries), and save it back
+    // after each attempt; see stageCheckpointScript / saveCheckpointScript.
+    beforeScript { stageCheckpointScript(meta.id) }
+    afterScript { saveCheckpointScript(meta.id) }
+
+    input:
+    tuple val(meta), path(dataset)
+
+    output:
+    tuple val(meta), path("model_output"), emit: model
+    tuple val(meta), path("model_output/chkpoint.pt"), emit: weights
+    path "versions.yml"                  , emit: versions
+
+    script:
+    trainScript(meta, dataset.toString(), task.process)
+}
+
+// One model trained on every sample's dataset (--joint_training). Each patch is drawn
+// from a randomly chosen dataset and genes are mapped into the union gene panel (see
+// ebbf-train --dataset). The datasets all arrive named stdata.npz, so each is staged
+// in its own numbered directory.
+process EBBF_TRAIN_JOINT {
+    tag "$meta.id"
+    label 'process_high'
+    label 'process_gpu'
+
+    errorStrategy 'retry'
+    maxRetries 10
+
+    beforeScript { stageCheckpointScript(meta.id) }
+    afterScript { saveCheckpointScript(meta.id) }
+
+    input:
+    tuple val(meta), path(datasets, stageAs: 'datasets/ds?/*')
+
+    output:
+    tuple val(meta), path("model_output"), emit: model
+    tuple val(meta), path("model_output/chkpoint.pt"), emit: weights
+    path "versions.yml"                  , emit: versions
+
+    script:
+    trainScript(meta, datasets.collect { f -> f.toString() }.join(' '), task.process)
 }

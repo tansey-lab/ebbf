@@ -4,6 +4,7 @@ import tempfile
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
+import numpy as np
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -197,8 +198,16 @@ class FlowInference:
         return h, bounds
 
 
-def _batch_to_table(flow_inference: FlowInference, batch: dict[str, torch.Tensor]) -> pa.Table:
-    """Run inference on a single batch and return results as an Arrow table."""
+def _batch_to_table(
+    flow_inference: FlowInference,
+    batch: dict[str, torch.Tensor],
+    gene_names: np.ndarray | None = None,
+) -> pa.Table:
+    """Run inference on a single batch and return results as an Arrow table.
+
+    ``gene_names`` maps the shard's ``tx_gene_idx`` to names; when given, a
+    ``feature_name`` column is written so shards are self-describing.
+    """
     result = flow_inference.flow(batch)
     tx_seqlens = batch["tx_seqlens"]
     patch_center = torch.repeat_interleave(batch["patch_center"], repeats=tx_seqlens, dim=0)
@@ -210,23 +219,28 @@ def _batch_to_table(flow_inference: FlowInference, batch: dict[str, torch.Tensor
     noise_prob = result["tx_noise_prob"].cpu().numpy()  ## (2, S)
     patch_index = patch_index.numpy()
 
-    return pa.table(
-        {
-            "tx_idx": result["tx_idx"].cpu().numpy(),
-            "tx_x": tx_pos[:, 0],
-            "tx_y": tx_pos[:, 1],
-            "tx_initial_x": tx_initial_pos[:, 0],
-            "tx_initial_y": tx_initial_pos[:, 1],
-            "tx_gene_idx": batch["tx_gene_idx"].numpy(),
-            "tx_dist": result["sq_dist"].cpu().numpy(),
-            "patch_idx_0": patch_index[:, 0],
-            "patch_idx_1": patch_index[:, 1],
-            "patch_idx_2": patch_index[:, 2],
-            "subset_idx": subset_index.numpy(),
-            "tx_noise_prob_0": noise_prob[0],
-            "tx_noise_prob_1": noise_prob[1],
-        }
-    )
+    out_gene_idx = batch.get("tx_out_gene_idx", batch["tx_gene_idx"]).numpy()
+
+    columns = {
+        "tx_idx": result["tx_idx"].cpu().numpy(),
+        "tx_x": tx_pos[:, 0],
+        "tx_y": tx_pos[:, 1],
+        "tx_initial_x": tx_initial_pos[:, 0],
+        "tx_initial_y": tx_initial_pos[:, 1],
+        ## Gene indices in the slide's own panel (see TxPatchDataset)
+        "tx_gene_idx": out_gene_idx,
+        "tx_dist": result["sq_dist"].cpu().numpy(),
+        "patch_idx_0": patch_index[:, 0],
+        "patch_idx_1": patch_index[:, 1],
+        "patch_idx_2": patch_index[:, 2],
+        "subset_idx": subset_index.numpy(),
+        "tx_noise_prob_0": noise_prob[0],
+        "tx_noise_prob_1": noise_prob[1],
+    }
+    if gene_names is not None:
+        names = np.where(out_gene_idx >= 0, gene_names[np.maximum(out_gene_idx, 0)], "None")
+        columns["feature_name"] = pa.array(names, type=pa.string())
+    return pa.table(columns)
 
 
 ## Each transcript keeps the copy from the patch whose center it lies closest to;
@@ -258,7 +272,9 @@ def infer(
     writer = None
     try:
         for batch in tqdm(dataloader):
-            table = _batch_to_table(flow_inference, batch)
+            table = _batch_to_table(
+                flow_inference, batch, gene_names=getattr(dataset, "output_gene_names", None)
+            )
             if writer is None:
                 writer = pq.ParquetWriter(tmp_path, table.schema)
             writer.write_table(table)

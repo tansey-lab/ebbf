@@ -11,6 +11,7 @@ import torch
 from omegaconf import OmegaConf
 
 from ebbf.compat import get_num_cpus
+from ebbf.data.data import checkpoint_gene_panel
 from ebbf.data.datasets import TxPatchDataset
 from ebbf.data.st_dataset import STDataset, detect_input_format
 from ebbf.inference.infer import FlowInference, infer
@@ -112,7 +113,22 @@ def main():
             tx_path = os.path.join(zarr_dir, "points/transcripts")
     tx_dataset = ds.dataset(tx_path, format="parquet")
     stdata = STDataset.load(dataset)
-    config.n_genes = stdata.genes.shape[0]
+    # Gene panel the model was trained on. Checkpoints saved before panels were stored
+    # (always single-dataset) are assumed to use this slide's own panel, as before.
+    model_genes = checkpoint_gene_panel(weights_path)
+    output_genes = None
+    if model_genes is None:
+        model_genes = stdata.genes
+    else:
+        output_genes = stdata.genes
+        n_missing = len(set(stdata.genes.astype(str)) - set(model_genes))
+        logger.info(
+            "Model gene panel: %d genes (this slide: %d, %d not in the model panel)",
+            len(model_genes),
+            stdata.genes.shape[0],
+            n_missing,
+        )
+    config.n_genes = len(model_genes)
     curr_bboxes = np.array_split(stdata.boxes, n_workers)[worker_id].copy()
     if pad_boxes > 0.0:
         curr_bboxes[:, :2] -= pad_boxes  ## xmin, ymin
@@ -128,7 +144,8 @@ def main():
         boxes=curr_bboxes,
         tx_dataset=tx_dataset,
         nuc_xy=stdata.nuc_xy,
-        genes=stdata.genes,
+        genes=model_genes,
+        output_genes=output_genes,
         patch_size=config.data.patch_size,
         patch_padding=config.data.patch_padding,
         overlap=20,  # x_overlap = y_overlap
