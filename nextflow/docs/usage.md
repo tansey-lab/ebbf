@@ -144,6 +144,7 @@ The model and training settings are named after their keys in the EBB&Flow confi
 | `--wandb_enabled`                                     | false        | `train.wandb_enabled`. Pass the key with `--wandb_api_key`        |
 | `--infer_device`                                      | `auto`       | `infer.device`: `auto`, `cuda`, `mps` or `cpu`                    |
 | `--infer_atol`, `--infer_rtol`                        | 1e-5, 1e-5   | `infer.atol`, `infer.rtol`                                        |
+| `--infer_method`, `--infer_steps`                     | `dopri5`, null | `infer.method`, `infer.steps`: `rk4` with 10 steps is ~1.5× faster than `dopri5` at 1e-5 |
 
 Lists are written as comma-separated strings, as in `--attn_resolutions '32,16'`. Config keys not listed here keep the package defaults. Inference must use the model settings the weights were trained with, so keep the model parameters unchanged when passing `--model_weights` from another run.
 

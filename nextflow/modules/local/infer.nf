@@ -52,6 +52,8 @@ infer:
   device: ${params.infer_device}
   atol: ${params.infer_atol}
   rtol: ${params.infer_rtol}
+  method: ${params.infer_method}
+  steps: ${params.infer_steps}
 EOFCONFIG
 
     ebbf-infer \\

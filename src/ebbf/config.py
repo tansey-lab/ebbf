@@ -218,6 +218,13 @@ class InferConfig:
     rtol: float = 1e-5
     """Relative tolerance for ODE solver."""
 
+    method: str = "dopri5"
+    """ODE solver: adaptive 'dopri5' (uses atol / rtol) or fixed-step 'euler', 'midpoint',
+    'rk4' (uses steps)."""
+
+    steps: int | None = None
+    """Number of steps over t in [0, 1] for fixed-step methods (e.g. rk4 with 10 steps)."""
+
     device: str = "auto"
     """Device for inference: 'auto', 'cuda', 'mps', or 'cpu'."""
 
