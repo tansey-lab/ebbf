@@ -1,6 +1,7 @@
 """Tests for the datasets module, particularly patch sampling behavior."""
 
 import pickle
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -249,10 +250,14 @@ class _CountingDataset:
 
     def __init__(self, dataset: ds.Dataset):
         self.dataset = dataset
-        self.n_filters = 0
+        self.expressions: list[ds.Expression] = []
+
+    @property
+    def n_filters(self) -> int:
+        return len(self.expressions)
 
     def filter(self, expression: ds.Expression) -> ds.Dataset:
-        self.n_filters += 1
+        self.expressions.append(expression)
         return self.dataset.filter(expression)
 
 
@@ -345,3 +350,57 @@ class TestTxPatchDataset:
         again = [e["tx_idx"] for e in pickle.loads(pickle.dumps(dataset))]
         assert len(first) == len(again)
         assert all(torch.equal(a, b) for a, b in zip(first, again))
+
+    def test_pickle_drops_the_transcript_cache(self, tx_dataset):
+        """DataLoader workers get a dataset without the parent's cached transcripts"""
+        dataset = self._make(tx_dataset)
+        sum(1 for _ in dataset)
+        assert dataset._cached_box_tx
+        assert pickle.loads(pickle.dumps(dataset))._cached_box_tx == {}
+        assert dataset._cached_box_tx
+
+    def test_scan_keeps_only_rows_inside_the_boxes(self, tx_dataset):
+        """Rows between boxes, inside their joint bounding box, are not loaded"""
+        counting = _CountingDataset(tx_dataset)
+        dataset = self._make(counting)
+        sum(1 for _ in dataset)
+        (expression,) = counting.expressions
+        loaded = tx_dataset.filter(expression).to_table()
+
+        table = tx_dataset.to_table()
+        x = table["x_location"].to_numpy()
+        y = table["y_location"].to_numpy()
+        in_any_box = np.zeros(len(table), dtype=bool)
+        for box_idx in range(len(self.BOXES)):
+            xmin, xmax, ymin, ymax = dataset._box_bounds(box_idx)
+            in_any_box |= (x >= xmin) & (x <= xmax) & (y >= ymin) & (y <= ymax)
+        expected = table.filter(pa.array(in_any_box & table["is_gene"].to_numpy()))
+        np.testing.assert_array_equal(
+            loaded["transcript_id"].to_numpy(), expected["transcript_id"].to_numpy()
+        )
+        ## The boxes' joint bounding box holds rows outside both boxes
+        xmins, xmaxs, ymins, ymaxs = zip(*(dataset._box_bounds(b) for b in range(2)))
+        in_bbox = (x >= min(xmins)) & (x <= max(xmaxs)) & (y >= min(ymins)) & (y <= max(ymaxs))
+        assert (in_bbox & ~in_any_box).any()
+
+    @pytest.mark.parametrize("worker_id", [0, 1])
+    def test_dataloader_workers_load_only_their_boxes(self, tx_dataset, monkeypatch, worker_id):
+        """Each worker's patches here are one box; it scans and holds only that box"""
+        expected = {tuple(e["patch_indices"][0].tolist()): e for e in self._make(tx_dataset)}
+
+        monkeypatch.setattr(
+            torch.utils.data,
+            "get_worker_info",
+            lambda: SimpleNamespace(id=worker_id, num_workers=len(self.BOXES)),
+        )
+        counting = _CountingDataset(tx_dataset)
+        dataset = self._make(counting)
+        elements = list(dataset)
+
+        assert {e["patch_indices"][0, 0].item() for e in elements} == {worker_id}
+        assert counting.n_filters == 1
+        assert set(dataset._cached_box_tx) == {worker_id}
+        for e in elements:
+            assert torch.equal(
+                e["tx_idx"], expected[tuple(e["patch_indices"][0].tolist())]["tx_idx"]
+            )

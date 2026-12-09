@@ -1,5 +1,7 @@
+import functools
 import logging
 import math
+import operator
 from collections.abc import Iterator
 from copy import deepcopy
 
@@ -231,12 +233,28 @@ class TxPatchDataset(IterableDataset):
         ## for BOXES_PER_SCAN consecutive boxes at a time. Each process holds one
         ## group's transcripts in memory; because __iter__ walks patch_coords,
         ## which is grouped by box, the transcript file is scanned once per group
-        ## of boxes instead of once per patch.
+        ## of boxes instead of once per patch. Groups are drawn only from the
+        ## boxes this process iterates over (see _set_scan_boxes), so DataLoader
+        ## workers do not load each other's boxes.
         self._tx_columns = ["transcript_id", self.x_col, self.y_col, "feature_name"]
         self._cached_box_tx: dict[int, pa.Table] = {}
+        self._set_scan_boxes(self.patch_coords)
 
     def __len__(self):
         return len(self.patch_coords)
+
+    def __getstate__(self) -> dict:
+        ## Do not ship cached transcripts to DataLoader workers; each worker
+        ## loads its own boxes
+        state = self.__dict__.copy()
+        state["_cached_box_tx"] = {}
+        return state
+
+    def _set_scan_boxes(self, patches: list[tuple[int, int, int]]) -> None:
+        """Set the boxes, in iteration order, that transcript scans are grouped from"""
+        self._scan_boxes = list(dict.fromkeys(box_idx for box_idx, _, _ in patches))
+        self._scan_box_pos = {b: i for i, b in enumerate(self._scan_boxes)}
+        self._cached_box_tx = {}
 
     def _bounds_filter(self, xmin: float, xmax: float, ymin: float, ymax: float) -> ds.Expression:
         """Select transcripts inside the bounds, edges included"""
@@ -257,15 +275,25 @@ class TxPatchDataset(IterableDataset):
         ## so a patch's filter selects the same rows, in the same order, as a
         ## filter over the full transcript file.
         if box_idx not in self._cached_box_tx:
-            first = box_idx - box_idx % BOXES_PER_SCAN
-            group = range(first, min(first + BOXES_PER_SCAN, len(self.boxes)))
-            box_bounds = {
-                b: self._box_bounds(b) for b in group if min(self._box_patch_counts[b]) > 0
-            }
+            pos = self._scan_box_pos.get(box_idx)
+            if pos is None:
+                group = [box_idx]
+            else:
+                first = pos - pos % BOXES_PER_SCAN
+                group = self._scan_boxes[first : first + BOXES_PER_SCAN]
+            box_bounds = {b: self._box_bounds(b) for b in group}
+            ## Keep only rows inside one of the boxes, so boxes far apart (e.g.
+            ## different TMA punches) do not pull in the transcripts between
+            ## them. The overall bounding box is redundant but lets the scan skip
+            ## row groups by their min/max statistics.
             xmins, xmaxs, ymins, ymaxs = zip(*box_bounds.values(), strict=True)
+            in_any_box = functools.reduce(
+                operator.or_, (self._bounds_filter(*bounds) for bounds in box_bounds.values())
+            )
             group_tx = self.tx_dataset.filter(
                 ds.field("is_gene")
                 & self._bounds_filter(min(xmins), max(xmaxs), min(ymins), max(ymaxs))
+                & in_any_box
             ).to_table(self._tx_columns)
             self._cached_box_tx = {
                 b: group_tx.filter(self._bounds_filter(*bounds)) for b, bounds in box_bounds.items()
@@ -407,6 +435,9 @@ class TxPatchDataset(IterableDataset):
         else:
             # Single process
             worker_patches = self.patch_coords
+
+        ## Group transcript scans from this worker's boxes only
+        self._set_scan_boxes(worker_patches)
 
         # Iterate through patches
         for box_idx, patch_i, patch_j in worker_patches:
