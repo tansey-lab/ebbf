@@ -56,35 +56,6 @@ def weight_init(shape, mode, fan_in, fan_out):
     raise ValueError(f'Invalid init mode "{mode}"')
 
 
-class AttentionOp(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, q, k):
-        w = (
-            torch.einsum(
-                "ncq,nck->nqk",
-                q.to(torch.float32),
-                (k / np.sqrt(k.shape[1])).to(torch.float32),
-            )
-            .softmax(dim=2)
-            .to(q.dtype)
-        )
-        ctx.save_for_backward(q, k, w)
-        return w
-
-    @staticmethod
-    def backward(ctx, dw):
-        q, k, w = ctx.saved_tensors
-        db = torch._softmax_backward_data(
-            grad_output=dw.to(torch.float32),
-            output=w.to(torch.float32),
-            dim=2,
-            input_dtype=torch.float32,
-        )
-        dq = torch.einsum("nck,nqk->ncq", k.to(torch.float32), db).to(q.dtype) / np.sqrt(k.shape[1])
-        dk = torch.einsum("ncq,nqk->nck", q.to(torch.float32), db).to(k.dtype) / np.sqrt(k.shape[1])
-        return dq, dk
-
-
 class Linear(torch.nn.Module):
     def __init__(
         self,
@@ -331,8 +302,12 @@ class UNetBlock(torch.nn.Module):
                 .reshape(x.shape[0] * self.num_heads, x.shape[1] // self.num_heads, 3, -1)
                 .unbind(2)
             )
-            w = AttentionOp.apply(q, k)
-            a = torch.einsum("nqk,nck->ncq", w, v)
+            ## softmax(q^T k / sqrt(c)) v over (n, c, L) tensors. SDPA wants (n, L, c) and
+            ## dispatches to a fused (flash / memory-efficient) kernel instead of
+            ## materialising the L x L attention matrix. The fused kernels need the last
+            ## dimension contiguous, otherwise SDPA silently falls back to the slow math path.
+            q, k, v = (y.transpose(1, 2).contiguous() for y in (q, k, v))
+            a = F.scaled_dot_product_attention(q, k, v).transpose(1, 2)
             x = self.proj(a.reshape(*x.shape)).add_(x)
             x = x * self.skip_scale
         return x
