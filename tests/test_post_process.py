@@ -581,3 +581,64 @@ class TestFilterUniqueAndRemapTx:
         assert a.equals(b)
         ## bucket scratch files are cleaned up
         assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("dedup-")) == []
+
+
+def _pairs_single_linkage(xy: np.ndarray, epsilon: float) -> np.ndarray:
+    """Reference: connected components over every pair within epsilon."""
+    from scipy.sparse import coo_array
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import KDTree
+
+    n = xy.shape[0]
+    pairs = KDTree(xy).query_pairs(epsilon, output_type="ndarray")
+    if pairs.size == 0:
+        return np.arange(n)
+    graph = coo_array((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    return connected_components(graph, directed=False)[1]
+
+
+def _same_partition(a: np.ndarray, b: np.ndarray) -> bool:
+    n_joint = len(np.unique(np.stack([a, b], axis=1), axis=0))
+    return n_joint == len(np.unique(a)) == len(np.unique(b))
+
+
+class TestSingleLinkage:
+    """The grid version of _single_linkage gives the same clusters as listing all pairs."""
+
+    @pytest.mark.parametrize("seed", range(5))
+    def test_matches_pairs_on_blobs(self, seed):
+        from ebbf.inference.post_process import _single_linkage
+
+        rng = np.random.default_rng(seed)
+        ## Dense blobs (converged cells), loose transcripts, and exact duplicates
+        centers = rng.uniform(0, 60, size=(25, 2))
+        blob = centers[rng.integers(0, 25, 4000)] + rng.normal(0, 0.4, size=(4000, 2))
+        loose = rng.uniform(-5, 65, size=(1500, 2))
+        xy = np.concatenate([blob, loose, blob[:300]])
+        for eps in (0.5, 1.5, 3.0):
+            got = _single_linkage(xy, eps)
+            assert got.dtype == np.int64 and got.shape == (len(xy),)
+            assert _same_partition(got, _pairs_single_linkage(xy, eps))
+
+    def test_chains_at_spacing(self):
+        from ebbf.inference.post_process import _single_linkage
+
+        ## Points spaced just under / over epsilon along lines at several angles
+        eps = 1.5
+        pieces = []
+        for k, angle in enumerate(np.linspace(0, np.pi / 2, 7)):
+            step = eps * (0.999 if k % 2 == 0 else 1.001)
+            t = np.arange(30)[:, None] * step
+            pieces.append(np.array([0.0, 10.0 * k]) + t * [np.cos(angle), np.sin(angle)])
+        xy = np.concatenate(pieces)
+        got = _single_linkage(xy, eps)
+        assert _same_partition(got, _pairs_single_linkage(xy, eps))
+
+    def test_small_inputs(self):
+        from ebbf.inference.post_process import _single_linkage
+
+        assert _single_linkage(np.zeros((0, 2)), 1.5).shape == (0,)
+        assert _single_linkage(np.array([[3.0, 4.0]]), 1.5).tolist() == [0]
+        xy = np.array([[0.0, 0.0], [0.0, 0.0], [5.0, 5.0]])
+        got = _single_linkage(xy, 1.5)
+        assert got[0] == got[1] != got[2]
