@@ -179,6 +179,8 @@ def main():
         device=device,
         atol=config.infer.get("atol", 1e-5),
         rtol=config.infer.get("rtol", 1e-5),
+        method=config.infer.get("method", "dopri5"),
+        steps=config.infer.get("steps", None),
     )
 
     # Run inference
