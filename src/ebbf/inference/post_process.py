@@ -7,6 +7,7 @@ import time
 import uuid
 
 import anndata
+import numba
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -81,17 +82,97 @@ def _init_cluster_worker(epsilon: float, output_path: str, input_path: str):
     _CLUSTER_INPUT_PATH = input_path
 
 
+@numba.njit(cache=False, nogil=True)
+def _find_root(parent: np.ndarray, i: int) -> int:
+    while parent[i] != i:
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    return i
+
+
+@numba.njit(cache=False, nogil=True)
+def _link_cells(
+    x: np.ndarray, y: np.ndarray, start: np.ndarray, nbr: np.ndarray, eps2: float
+) -> np.ndarray:
+    """Union-find over grid cells. Points are sorted by cell; cell ``a`` holds points
+    ``start[a]:start[a + 1]`` and ``nbr[a]`` lists its occupied neighbor cells (-1 if empty).
+    Two cells are joined if any cross pair is within ``sqrt(eps2)``. Cell pairs already in
+    one component are skipped, and the pair scan stops at the first hit."""
+    n_cells = start.shape[0] - 1
+    parent = np.arange(n_cells)
+    for a in range(n_cells):
+        for k in range(nbr.shape[1]):
+            b = nbr[a, k]
+            if b < 0:
+                continue
+            ra = _find_root(parent, a)
+            rb = _find_root(parent, b)
+            if ra == rb:
+                continue
+            hit = False
+            for i in range(start[a], start[a + 1]):
+                xi = x[i]
+                yi = y[i]
+                for j in range(start[b], start[b + 1]):
+                    dx = xi - x[j]
+                    dy = yi - y[j]
+                    if dx * dx + dy * dy <= eps2:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                parent[ra] = rb
+    for a in range(n_cells):
+        parent[a] = _find_root(parent, a)
+    return parent
+
+
+## Half of the 5x5 cell neighborhood (each unordered cell pair is checked once)
+_NEIGHBOR_OFFSETS = np.array(
+    [(dx, dy) for dx in range(-2, 3) for dy in range(-2, 3) if (dx, dy) > (0, 0)], dtype=np.int64
+)
+
+
 def _single_linkage(xy: np.ndarray, epsilon: float) -> np.ndarray:
-    """Connected components of the epsilon-neighborhood graph (single-linkage clusters)."""
+    """Connected components of the epsilon-neighborhood graph (single-linkage clusters).
+
+    Points are put in square cells of side ``epsilon / sqrt(2)``, so all points in a cell
+    are within ``epsilon`` of each other and each cell is connected. Neighboring cells (up
+    to 2 cells away) are joined when any cross pair is within ``epsilon``. This gives the
+    same clusters as listing every pair within ``epsilon`` (KDTree.query_pairs), but its
+    cost grows with the number of points, not pairs: after the flow, transcripts pile up
+    at cell centers and a WTA slide has ~1,500 pairs per transcript.
+    """
     n = xy.shape[0]
-    pairs = KDTree(xy).query_pairs(epsilon, output_type="ndarray")
-    if pairs.size == 0:
-        return np.arange(n, dtype=np.int64)
-    graph = coo_array(
-        (np.ones(pairs.shape[0], dtype=np.int8), (pairs[:, 0], pairs[:, 1])), shape=(n, n)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    side = epsilon / np.sqrt(2.0) * (1 - 1e-6)  # margin for rounding in the cell index
+    lo = xy.min(axis=0)
+    cx = np.floor((xy[:, 0] - lo[0]) / side).astype(np.int64) + 2
+    cy = np.floor((xy[:, 1] - lo[1]) / side).astype(np.int64) + 2
+    width = int(cy.max()) + 3
+    key = cx * width + cy
+
+    order = np.argsort(key, kind="stable")
+    cell_keys, start = np.unique(key[order], return_index=True)
+    start = np.append(start, n).astype(np.int64)
+
+    nbr_keys = cell_keys[:, None] + (_NEIGHBOR_OFFSETS[:, 0] * width + _NEIGHBOR_OFFSETS[:, 1])
+    pos = np.minimum(np.searchsorted(cell_keys, nbr_keys), cell_keys.shape[0] - 1)
+    nbr = np.where(cell_keys[pos] == nbr_keys, pos, -1).astype(np.int64)
+
+    root = _link_cells(
+        np.ascontiguousarray(xy[order, 0], dtype=np.float64),
+        np.ascontiguousarray(xy[order, 1], dtype=np.float64),
+        start,
+        nbr,
+        float(epsilon) ** 2,
     )
-    _, cluster_id = connected_components(graph, directed=False)
-    return cluster_id.astype(np.int64, copy=False)
+    _, cell_label = np.unique(root, return_inverse=True)
+    cluster_id = np.empty(n, dtype=np.int64)
+    cluster_id[order] = np.repeat(cell_label, np.diff(start))
+    return cluster_id
 
 
 def _cluster_fragment(fragment_path: str) -> str:
@@ -391,7 +472,7 @@ def double_grid_and_group(
 
 
 def grid_level_cluster(input_path: str, output_path: str, epsilon: float, n_workers: int):
-    """Single-linkage clustering (KDTree pairs + connected components) per super_grid_label."""
+    """Single-linkage clustering (grid cells + union-find) per super_grid_label."""
     source_dataset = ds.dataset(input_path, format="parquet")
     fragment_paths = [f.path for f in source_dataset.get_fragments()]
 
