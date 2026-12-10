@@ -29,6 +29,7 @@ class EMA(Module):
             ]
         )
         self.backup_params: list[torch.Tensor] = []
+        self._num_updates_host: int | None = None
 
     def train(self, mode: bool) -> None:
         if self.training == mode:
@@ -46,8 +47,14 @@ class EMA(Module):
         super().train(mode)
 
     def update_ema(self, overwrite: bool = False) -> None:
+        ## Mirror the update count on the host so the decay needs no device sync. The
+        ## buffer stays authoritative (it is what checkpoints store), so re-read it once
+        ## after construction or a state-dict load.
+        if self._num_updates_host is None:
+            self._num_updates_host = int(self.num_updates.item())
+        self._num_updates_host += 1
         self.num_updates += 1
-        num_updates = self.num_updates.item()
+        num_updates = self._num_updates_host
         if overwrite:
             decay = 0.0
         else:
@@ -55,8 +62,16 @@ class EMA(Module):
 
         with torch.no_grad():
             params = [p for p in self.model.parameters() if p.requires_grad]
-            for shadow, param in zip(self.shadow_params, params):
-                shadow.sub_((1 - decay) * (shadow - param))
+            shadows = list(self.shadow_params)
+            if overwrite:
+                torch._foreach_copy_(shadows, params)
+            else:
+                ## shadow -= (1 - decay) * (shadow - param), as one fused multi-tensor op
+                torch._foreach_lerp_(shadows, params, 1.0 - decay)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        self._num_updates_host = None
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.model(*args, **kwargs)
