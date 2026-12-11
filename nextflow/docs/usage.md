@@ -13,7 +13,7 @@ lung_2,/data/spatialdata/lung_2.zarr
 | Column              | Required | Meaning                                                                                                                    |
 | ------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `sample`            | yes      | Sample name, without spaces. Names the sample's output folder                                                              |
-| `zarr_dir`          | yes      | Xenium Ranger output directory or SpatialData zarr                                                                         |
+| `zarr_dir`          | yes      | Xenium Ranger output directory, SpatialData zarr, or 10x Atera output directory (converted to SpatialData by the pipeline) |
 | `model_weights`     | no       | A `.pt` checkpoint. Training is skipped and these weights are used for inference                                           |
 | `preprocess_dir`    | no       | A directory holding `stdata.npz` and `transcripts.parquet` from an earlier run. Preprocessing is skipped                   |
 | `inference_results` | no       | A directory of `part-*.parquet` inference shards, either directly or under `<sample>/`. Training and inference are skipped |

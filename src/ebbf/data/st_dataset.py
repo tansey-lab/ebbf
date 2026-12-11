@@ -49,6 +49,14 @@ def detect_input_format(input_dir: str) -> str:
     if has_spatialdata:
         return "spatialdata"
 
+    from ebbf.data.atera import is_atera_dir
+
+    if is_atera_dir(input_dir):
+        raise ValueError(
+            f"'{input_dir}' is 10x Atera output (experiment.spatial + *.zarr.zip). Convert it "
+            "first with `ebbf-convert-atera <atera_dir> <output.zarr>`; the Nextflow pipeline "
+            "does this automatically."
+        )
     raise ValueError(
         f"Could not detect input format for '{input_dir}'. "
         "Expected either Xenium output "

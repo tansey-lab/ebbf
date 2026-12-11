@@ -3,7 +3,8 @@ Input format detection and loading utilities for Xenium spatial transcriptomics 
 
 Supports two input formats:
 1. Xenium Ranger output directory (direct from 10x Genomics instrument)
-2. SpatialData zarr directory (converted via spatialdata-io)
+2. SpatialData zarr directory (converted via spatialdata-io, or from 10x Atera output
+   via `ebbf-convert-atera`; see ebbf.data.atera)
 """
 
 import os
