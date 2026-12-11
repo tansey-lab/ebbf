@@ -19,6 +19,10 @@ from ebbf.model.ema import EMA
 
 logger = logging.getLogger(__name__)
 
+## torchdiffeq solvers that take a fixed number of steps (``steps``) instead of a tolerance
+FIXED_STEP_METHODS = ("euler", "midpoint", "rk4")
+ADAPTIVE_METHODS = ("dopri5", "dopri8", "bosh3", "adaptive_heun")
+
 
 class FlowInference:
     def __init__(
@@ -30,7 +34,19 @@ class FlowInference:
         device: torch.device,
         atol: float = 1e-5,
         rtol: float = 1e-5,
+        method: str = "dopri5",
+        steps: int | None = None,
     ):
+        if method in FIXED_STEP_METHODS:
+            if steps is None or steps < 1:
+                raise ValueError(f"method={method!r} needs a positive number of steps")
+        elif method in ADAPTIVE_METHODS:
+            if steps is not None:
+                raise ValueError(f"steps only applies to {FIXED_STEP_METHODS}, not {method!r}")
+        else:
+            raise ValueError(
+                f"Unknown ODE method {method!r}; use one of {ADAPTIVE_METHODS + FIXED_STEP_METHODS}"
+            )
 
         self.patch_size = patch_size
         self.patch_padding = patch_padding
@@ -43,6 +59,8 @@ class FlowInference:
         self.device = device
         self.atol = atol
         self.rtol = rtol
+        self.method = method
+        self.steps = steps
         self.L = (self.patch_size + 2 * self.patch_padding) / self.patch_size
 
     def prepare_inputs(self, batch: dict[str, torch.Tensor]):
@@ -84,14 +102,19 @@ class FlowInference:
             )
 
             ## torchdiffeq keeps solver time in float64 (as in ndiff); MPS has no float64
-            options = {"dtype": torch.float32} if self.device.type == "mps" else None
+            options = {"dtype": torch.float32} if self.device.type == "mps" else {}
+            if self.method in FIXED_STEP_METHODS:
+                ## Fixed grid over t in [0, 1]: no step-size control, so the result does not
+                ## depend on which other patches share the batch
+                options["step_size"] = 1.0 / self.steps
             x = odeint(
                 ode_func,
                 batch["tx_xy"],
                 time_grid,
                 atol=self.atol,
                 rtol=self.rtol,
-                options=options,
+                method=self.method,
+                options=options or None,
             )
 
             ## Scale back to the original coordinates

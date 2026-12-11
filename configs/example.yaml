@@ -56,4 +56,6 @@ infer:
   model_checkpoint: null
   atol: 1e-5
   rtol: 1e-5
+  method: dopri5 # ODE solver: dopri5 (adaptive, atol/rtol) or euler / midpoint / rk4 (fixed steps)
+  steps: null # number of steps for fixed-step methods, e.g. rk4 with 10 steps
   device: auto # device for inference (auto, cuda, or cpu)
