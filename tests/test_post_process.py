@@ -1,5 +1,7 @@
 """Tests for post-processing stages."""
 
+import os
+
 import anndata
 import numpy as np
 import polars as pl
@@ -642,3 +644,109 @@ class TestSingleLinkage:
         xy = np.array([[0.0, 0.0], [0.0, 0.0], [5.0, 5.0]])
         got = _single_linkage(xy, 1.5)
         assert got[0] == got[1] != got[2]
+
+
+def _old_grid_connected_components(input_path: str) -> pl.DataFrame:
+    """Reference: step 4 as it was (polars join on transcript_id + scipy components)."""
+    from scipy.sparse import coo_array
+    from scipy.sparse.csgraph import connected_components
+
+    part = pl.read_parquet(input_path).with_columns(ck_encode())
+    v0 = part.filter(pl.col("grid_version") == 0).select("transcript_id", ck0="_ck")
+    v1 = part.filter(pl.col("grid_version") == 1).select("transcript_id", ck1="_ck")
+    edges = v0.join(v1, on="transcript_id").select("ck0", "ck1").unique()
+    u0, i0 = np.unique(edges["ck0"].to_numpy(), return_inverse=True)
+    u1, i1 = np.unique(edges["ck1"].to_numpy(), return_inverse=True)
+    n = len(u0) + len(u1)
+    graph = coo_array((np.ones(len(edges)), (i0, i1 + len(u0))), shape=(n, n))
+    _, labels = connected_components(graph, directed=False)
+    mapping = dict(zip(np.concatenate([u0, u1]).tolist(), labels.tolist()))
+    return part.filter(pl.col("grid_version") == 0).with_columns(
+        pl.col("_ck").replace_strict(mapping).alias("ef_cluster_id")
+    )
+
+
+def _write_step3_file(root, grid_version, file_group, tx, sgl, cid):
+    d = os.path.join(root, f"grid_version={grid_version}", f"file_group={file_group}")
+    os.makedirs(d, exist_ok=True)
+    pl.DataFrame(
+        {
+            "transcript_id": pl.Series(tx, dtype=pl.Int64),
+            "x": pl.Series(np.zeros(len(tx)), dtype=pl.Float32),
+            "super_grid_label": pl.Series(sgl, dtype=pl.Int64),
+            "file_group": pl.Series([file_group] * len(tx), dtype=pl.Int32),
+            "grid_version": pl.Series([grid_version] * len(tx), dtype=pl.Int32),
+            "cluster_id": pl.Series(cid, dtype=pl.Int64),
+        }
+    ).write_parquet(os.path.join(d, "data.parquet"))
+
+
+class TestGridConnectedComponents:
+    @pytest.mark.parametrize("rows_per_bucket", [50_000_000, 7_000])
+    def test_matches_join_on_pipeline_output(self, tmp_path, monkeypatch, rows_per_bucket):
+        """Steps 2-3 on clumpy synthetic data with sparse transcript ids, then step 4
+        against the previous join-based version."""
+        import ebbf.inference.post_process as pp
+        from ebbf.inference.post_process import grid_connected_components, grid_level_cluster
+
+        monkeypatch.setattr(pp, "CC_ROWS_PER_BUCKET", rows_per_bucket)
+        rng = np.random.default_rng(0)
+        centers = rng.uniform(0, 400, size=(300, 2))
+        xy = np.concatenate(
+            [
+                centers[rng.integers(0, 300, 30_000)] + rng.normal(0, 2.0, (30_000, 2)),
+                rng.uniform(0, 400, size=(10_000, 2)),
+            ]
+        )
+        tx = rng.choice(10**14, size=len(xy), replace=False)
+        step1 = str(tmp_path / "step1.parquet")
+        pl.DataFrame(
+            {
+                "transcript_id": tx,
+                "x": xy[:, 0].astype(np.float32),
+                "y": xy[:, 1].astype(np.float32),
+                "feature_name": rng.choice(["A", "B"], len(xy)),
+            }
+        ).write_parquet(step1)
+        step2, step3 = str(tmp_path / "step2"), str(tmp_path / "step3")
+        double_grid_and_group(step1, step2, cluster_distance=1.5, min_size=2_000, n_file_groups=7)
+        grid_level_cluster(step2, step3, epsilon=1.5, n_workers=1)
+
+        out = str(tmp_path / "step4.parquet")
+        grid_connected_components(step3, out, n_threads=3)
+        got = pl.read_parquet(out)
+        ref = _old_grid_connected_components(step3)
+
+        assert got.height == ref.height == len(xy)
+        assert set(got.columns) == set(ref.columns)
+        j = got.select("transcript_id", "_ck", a="ef_cluster_id").join(
+            ref.select("transcript_id", "_ck", b="ef_cluster_id"), on="transcript_id"
+        )
+        assert j.height == len(xy)
+        assert (j["_ck"] == j["_ck_right"]).all()
+        n_a, n_b = j["a"].n_unique(), j["b"].n_unique()
+        assert n_a == n_b == j.select("a", "b").n_unique()
+        assert 1 < n_a < len(xy)
+
+    @pytest.mark.parametrize("rows_per_bucket", [50_000_000, 2])
+    def test_links_and_missing_transcripts(self, tmp_path, monkeypatch, rows_per_bucket):
+        """Grid-0 clusters linked through grid 1 (also across files); transcripts that
+        are missing from grid 1 keep their own grid-0 cluster."""
+        import ebbf.inference.post_process as pp
+        from ebbf.inference.post_process import grid_connected_components
+
+        monkeypatch.setattr(pp, "CC_ROWS_PER_BUCKET", rows_per_bucket)
+        root = str(tmp_path / "step3")
+        ## grid 0: file 0 has clusters A={1,2} B={3}; file 1 has C={4,5} D={6} E={7}
+        _write_step3_file(root, 0, 0, [1, 2, 3], [0, 0, 0], [0, 0, 1])
+        _write_step3_file(root, 0, 1, [4, 5, 6, 7], [1, 1, 1, 1], [0, 0, 1, 2])
+        ## grid 1: {2,4} links A-C, {3} alone, {5,6} links C-D; 7 is missing from grid 1
+        _write_step3_file(root, 1, 3, [2, 4, 1], [3, 3, 3], [0, 0, 0])
+        _write_step3_file(root, 1, 4, [3, 5, 6], [4, 4, 4], [5, 7, 7])
+
+        out = str(tmp_path / "step4.parquet")
+        grid_connected_components(root, out, n_threads=2)
+        got = dict(pl.read_parquet(out).select("transcript_id", "ef_cluster_id").iter_rows())
+        assert len(got) == 7
+        assert got[1] == got[2] == got[4] == got[5] == got[6]
+        assert len({got[1], got[3], got[7]}) == 3
