@@ -30,6 +30,7 @@ dependencies = [
     "numpy",
     "tqdm",
     "scipy",
+    "numba",
     "torch",
     "einops",
     "datasets",

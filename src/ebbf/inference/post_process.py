@@ -7,13 +7,13 @@ import time
 import uuid
 
 import anndata
+import numba
 import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
-from scipy.sparse import coo_array, csr_matrix
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse import csr_matrix
 from scipy.spatial import KDTree
 from tqdm import tqdm
 
@@ -81,17 +81,97 @@ def _init_cluster_worker(epsilon: float, output_path: str, input_path: str):
     _CLUSTER_INPUT_PATH = input_path
 
 
+@numba.njit(cache=False, nogil=True)
+def _find_root(parent: np.ndarray, i: int) -> int:
+    while parent[i] != i:
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    return i
+
+
+@numba.njit(cache=False, nogil=True)
+def _link_cells(
+    x: np.ndarray, y: np.ndarray, start: np.ndarray, nbr: np.ndarray, eps2: float
+) -> np.ndarray:
+    """Union-find over grid cells. Points are sorted by cell; cell ``a`` holds points
+    ``start[a]:start[a + 1]`` and ``nbr[a]`` lists its occupied neighbor cells (-1 if empty).
+    Two cells are joined if any cross pair is within ``sqrt(eps2)``. Cell pairs already in
+    one component are skipped, and the pair scan stops at the first hit."""
+    n_cells = start.shape[0] - 1
+    parent = np.arange(n_cells)
+    for a in range(n_cells):
+        for k in range(nbr.shape[1]):
+            b = nbr[a, k]
+            if b < 0:
+                continue
+            ra = _find_root(parent, a)
+            rb = _find_root(parent, b)
+            if ra == rb:
+                continue
+            hit = False
+            for i in range(start[a], start[a + 1]):
+                xi = x[i]
+                yi = y[i]
+                for j in range(start[b], start[b + 1]):
+                    dx = xi - x[j]
+                    dy = yi - y[j]
+                    if dx * dx + dy * dy <= eps2:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                parent[ra] = rb
+    for a in range(n_cells):
+        parent[a] = _find_root(parent, a)
+    return parent
+
+
+## Half of the 5x5 cell neighborhood (each unordered cell pair is checked once)
+_NEIGHBOR_OFFSETS = np.array(
+    [(dx, dy) for dx in range(-2, 3) for dy in range(-2, 3) if (dx, dy) > (0, 0)], dtype=np.int64
+)
+
+
 def _single_linkage(xy: np.ndarray, epsilon: float) -> np.ndarray:
-    """Connected components of the epsilon-neighborhood graph (single-linkage clusters)."""
+    """Connected components of the epsilon-neighborhood graph (single-linkage clusters).
+
+    Points are put in square cells of side ``epsilon / sqrt(2)``, so all points in a cell
+    are within ``epsilon`` of each other and each cell is connected. Neighboring cells (up
+    to 2 cells away) are joined when any cross pair is within ``epsilon``. This gives the
+    same clusters as listing every pair within ``epsilon`` (KDTree.query_pairs), but its
+    cost grows with the number of points, not pairs: after the flow, transcripts pile up
+    at cell centers and a WTA slide has ~1,500 pairs per transcript.
+    """
     n = xy.shape[0]
-    pairs = KDTree(xy).query_pairs(epsilon, output_type="ndarray")
-    if pairs.size == 0:
-        return np.arange(n, dtype=np.int64)
-    graph = coo_array(
-        (np.ones(pairs.shape[0], dtype=np.int8), (pairs[:, 0], pairs[:, 1])), shape=(n, n)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    side = epsilon / np.sqrt(2.0) * (1 - 1e-6)  # margin for rounding in the cell index
+    lo = xy.min(axis=0)
+    cx = np.floor((xy[:, 0] - lo[0]) / side).astype(np.int64) + 2
+    cy = np.floor((xy[:, 1] - lo[1]) / side).astype(np.int64) + 2
+    width = int(cy.max()) + 3
+    key = cx * width + cy
+
+    order = np.argsort(key, kind="stable")
+    cell_keys, start = np.unique(key[order], return_index=True)
+    start = np.append(start, n).astype(np.int64)
+
+    nbr_keys = cell_keys[:, None] + (_NEIGHBOR_OFFSETS[:, 0] * width + _NEIGHBOR_OFFSETS[:, 1])
+    pos = np.minimum(np.searchsorted(cell_keys, nbr_keys), cell_keys.shape[0] - 1)
+    nbr = np.where(cell_keys[pos] == nbr_keys, pos, -1).astype(np.int64)
+
+    root = _link_cells(
+        np.ascontiguousarray(xy[order, 0], dtype=np.float64),
+        np.ascontiguousarray(xy[order, 1], dtype=np.float64),
+        start,
+        nbr,
+        float(epsilon) ** 2,
     )
-    _, cluster_id = connected_components(graph, directed=False)
-    return cluster_id.astype(np.int64, copy=False)
+    _, cell_label = np.unique(root, return_inverse=True)
+    cluster_id = np.empty(n, dtype=np.int64)
+    cluster_id[order] = np.repeat(cell_label, np.diff(start))
+    return cluster_id
 
 
 def _cluster_fragment(fragment_path: str) -> str:
@@ -114,36 +194,113 @@ def _cluster_fragment(fragment_path: str) -> str:
 ###############
 ### STEP 1 ###
 ##############
-def filter_unique_and_remap_tx(input_path: str | list[str], output_path: str, idx2genes: dict):
-    logger.info("filter_unique_and_remap_tx: deduplicating transcripts and remapping gene indices")
 
-    ## Keep the copy of each transcript from the patch whose center it is closest to,
-    ## with the same tie-breaking as inference
-    df = (
-        pl.scan_parquet(input_path)
-        .sort(DEDUP_SORT_COLS)
-        .unique(subset="tx_idx", keep="first")
-        .drop(["tx_initial_x", "tx_initial_y", *DEDUP_SORT_COLS[1:]])
-    )
+## Inference shards hold every copy of a transcript (one per overlapping patch / subset).
+## Deduplicating means sorting them, which polars cannot stream, so the whole table is
+## materialized (3-4x its size with the sort permutation and gathered columns). Copies of a
+## transcript share a tx_idx, so large inputs are first split into buckets by tx_idx and each
+## bucket is deduplicated on its own; the kept rows are identical, peak memory is ~1/n.
+DEDUP_ROWS_PER_BUCKET = 50_000_000
+DEDUP_MAX_BUCKETS = 256  # bucket files are open for writing at the same time
 
+
+def _dedup_transcripts(ldf: pl.LazyFrame) -> pl.LazyFrame:
+    """Keep the copy of each transcript from the patch whose center it is closest to,
+    with the same tie-breaking as inference."""
+    return ldf.sort(DEDUP_SORT_COLS).unique(subset="tx_idx", keep="first").drop(DEDUP_SORT_COLS[1:])
+
+
+def _remap_tx_columns(ldf: pl.LazyFrame, idx2genes: dict) -> pl.LazyFrame:
     ## Rename to be consistent with everything else
-    df = df.rename({"tx_idx": "transcript_id", "tx_x": "x", "tx_y": "y"})
+    ldf = ldf.rename({"tx_idx": "transcript_id", "tx_x": "x", "tx_y": "y"})
 
     ## Gene names: shards from newer inference carry them directly, which does not
     ## depend on any panel's numbering. Older shards only have indices into this
     ## slide's gene panel.
-    if "feature_name" in df.collect_schema().names():
-        df = df.with_columns(pl.col("feature_name").cast(pl.String))
+    if "feature_name" in ldf.collect_schema().names():
+        ldf = ldf.with_columns(pl.col("feature_name").cast(pl.String))
     else:
-        df = df.with_columns(
+        ldf = ldf.with_columns(
             pl.col("tx_gene_idx").replace_strict(idx2genes, default="None").alias("feature_name")
         )
 
     ## Noise call from the noise head at t=1
-    df = df.with_columns((pl.col("tx_noise_prob_1") > 0.5).alias("is_noise"))
+    return ldf.with_columns((pl.col("tx_noise_prob_1") > 0.5).alias("is_noise"))
 
-    ## Ship it
-    df.sink_parquet(output_path)
+
+def _split_by_tx_idx(
+    dataset: ds.Dataset, columns: list[str], n_buckets: int, bucket_dir: str
+) -> list[str]:
+    """Stream the shards once, writing each row to bucket ``tx_idx % n_buckets``."""
+    paths = [os.path.join(bucket_dir, f"bucket-{b:05d}.parquet") for b in range(n_buckets)]
+    writers: dict[int, pq.ParquetWriter] = {}
+    try:
+        for batch in dataset.to_batches(columns=columns, batch_size=1 << 20):
+            if batch.num_rows == 0:
+                continue
+            bucket = np.mod(batch.column("tx_idx").to_numpy(zero_copy_only=False), n_buckets)
+            order = np.argsort(bucket, kind="stable")
+            bounds = np.concatenate(([0], np.cumsum(np.bincount(bucket, minlength=n_buckets))))
+            batch = batch.take(order)
+            for b in np.flatnonzero(np.diff(bounds)):
+                part = batch.slice(bounds[b], bounds[b + 1] - bounds[b])
+                if b not in writers:
+                    writers[b] = pq.ParquetWriter(paths[b], batch.schema)
+                writers[b].write_batch(part)
+    finally:
+        for w in writers.values():
+            w.close()
+    return [paths[b] for b in sorted(writers)]
+
+
+def filter_unique_and_remap_tx(
+    input_path: str | list[str],
+    output_path: str,
+    idx2genes: dict,
+    rows_per_bucket: int = DEDUP_ROWS_PER_BUCKET,
+):
+    logger.info("filter_unique_and_remap_tx: deduplicating transcripts and remapping gene indices")
+
+    dataset = ds.dataset(input_path, format="parquet")
+    ## Initial positions are not needed downstream; never read them
+    columns = [c for c in dataset.schema.names if c not in ("tx_initial_x", "tx_initial_y")]
+    n_rows = dataset.count_rows()
+    n_buckets = min(DEDUP_MAX_BUCKETS, max(1, -(-n_rows // max(1, rows_per_bucket))))
+
+    if n_buckets == 1:
+        ldf = pl.scan_parquet(input_path).select(columns)
+        _remap_tx_columns(_dedup_transcripts(ldf), idx2genes).sink_parquet(output_path)
+        logger.info("filter_unique_and_remap_tx: done → %s", output_path)
+        return "Success!"
+
+    logger.info(
+        "filter_unique_and_remap_tx: %d rows, deduplicating in %d tx_idx buckets",
+        n_rows,
+        n_buckets,
+    )
+    bucket_dir = os.path.join(
+        os.path.dirname(os.path.abspath(output_path)), "dedup-buckets-" + uuid.uuid4().hex
+    )
+    os.makedirs(bucket_dir)
+    writer = None
+    try:
+        bucket_paths = _split_by_tx_idx(dataset, columns, n_buckets, bucket_dir)
+        for path in tqdm(bucket_paths, desc="dedup buckets"):
+            table = (
+                _remap_tx_columns(_dedup_transcripts(pl.scan_parquet(path)), idx2genes)
+                .collect()
+                .to_arrow()
+            )
+            os.remove(path)
+            if writer is None:
+                writer = pq.ParquetWriter(output_path, table.schema, compression="zstd")
+            writer.write_table(table)
+            del table
+    finally:
+        if writer is not None:
+            writer.close()
+        shutil.rmtree(bucket_dir, ignore_errors=True)
+
     logger.info("filter_unique_and_remap_tx: done → %s", output_path)
     return "Success!"
 
@@ -314,7 +471,7 @@ def double_grid_and_group(
 
 
 def grid_level_cluster(input_path: str, output_path: str, epsilon: float, n_workers: int):
-    """Single-linkage clustering (KDTree pairs + connected components) per super_grid_label."""
+    """Single-linkage clustering (grid cells + union-find) per super_grid_label."""
     source_dataset = ds.dataset(input_path, format="parquet")
     fragment_paths = [f.path for f in source_dataset.get_fragments()]
 
@@ -378,62 +535,176 @@ def ck_decode_cluster_id(expr: pl.Expr = pl.col("_ck")) -> pl.Expr:
     return (expr & _CK_MASK_31).alias("cluster_id")
 
 
-def grid_connected_components(input_path: str, output_path: str, n_parts: int = 50):
+def _ordered_map(fn, items: list, n_threads: int):
+    """``map(fn, items)`` on a thread pool, in order, with at most ``2 * n_threads`` results
+    pending at once (``Executor.map`` submits everything up front and holds every result)."""
+    window = 2 * n_threads
+    with cf.ThreadPoolExecutor(max_workers=n_threads) as executor:
+        pending = [executor.submit(fn, x) for x in items[:window]]
+        for i in range(len(items)):
+            result = pending[i].result()
+            pending[i] = None
+            if i + window < len(items):
+                pending.append(executor.submit(fn, items[i + window]))
+            yield result
 
-    # Partitioned join: each pass loads only transcript_ids where transcript_id % n_parts == k,
-    # capping peak memory to roughly 2 × (total_rows / n_parts) × 16 bytes instead of
-    # loading all ~458M rows per side at once.
-    logger.info("grid_connected_components: collecting edges (%d partitions)", n_parts)
-    edge_chunks: list[pl.DataFrame] = []
-    for k in tqdm(range(n_parts), desc="grid_connected_components"):
-        part = (
-            pl.scan_parquet(input_path)
-            .filter((pl.col("transcript_id") % n_parts) == k)
-            .with_columns(ck_encode())
-            .select(["transcript_id", "grid_version", "_ck"])
-            .collect(engine="streaming")
-        )
-        v0 = part.filter(pl.col("grid_version") == 0).select(
-            ["transcript_id", pl.col("_ck").alias("ck0")]
-        )
-        v1 = part.filter(pl.col("grid_version") == 1).select(
-            ["transcript_id", pl.col("_ck").alias("ck1")]
-        )
-        edge_chunks.append(v0.join(v1, on="transcript_id").select(["ck0", "ck1"]).unique())
 
-    edges = pl.concat(edge_chunks).unique().to_pandas()
-    logger.info(
-        "grid_connected_components: %d unique edges across %d clusters",
-        len(edges),
-        len(set(edges["ck0"]) | set(edges["ck1"])),
+def _local_cluster_index(df: pl.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Number the (super_grid_label, grid_version, cluster_id) clusters of one step 3 file
+    0..k-1. Returns each row's number and the k cluster keys (``_ck``)."""
+    keys, local = np.unique(df.select(ck_encode())["_ck"].to_numpy(), return_inverse=True)
+    return local.astype(np.int64, copy=False), keys
+
+
+def _split_by_bucket(tx: np.ndarray, n_buckets: int) -> tuple[np.ndarray, np.ndarray]:
+    """Row order grouping ``tx`` by ``tx % n_buckets``, and each bucket's start in it."""
+    bucket = tx % n_buckets
+    order = np.argsort(bucket, kind="stable")
+    starts = np.searchsorted(bucket[order], np.arange(n_buckets + 1))
+    return order, starts
+
+
+@numba.njit(cache=False, nogil=True)
+def _find_all_roots(parent: np.ndarray) -> np.ndarray:
+    for a in range(parent.shape[0]):
+        parent[a] = _find_root(parent, a)
+    return parent
+
+
+@numba.njit(cache=False, nogil=True)
+def _union_within_groups(parent: np.ndarray, group: np.ndarray, node: np.ndarray):
+    """Union every ``node`` that shares a ``group`` (rows sorted by group)."""
+    for i in range(1, group.shape[0]):
+        if group[i] == group[i - 1]:
+            ra = _find_root(parent, node[i - 1])
+            rb = _find_root(parent, node[i])
+            if ra != rb:
+                parent[ra] = rb
+
+
+def _grid_files(input_path: str, grid_version: int) -> list[str]:
+    root = os.path.join(input_path, f"grid_version={grid_version}")
+    return sorted(
+        os.path.join(dirpath, f)
+        for dirpath, _, files in os.walk(root)
+        for f in files
+        if f.endswith(".parquet")
     )
 
-    logger.info("grid_connected_components: running connected_components")
-    unique_ck0, idx_0 = np.unique(edges["ck0"], return_inverse=True)
-    unique_ck1, idx_1 = np.unique(edges["ck1"], return_inverse=True)
-    n_0 = unique_ck0.shape[0]
-    idx_1 = idx_1 + n_0
 
-    unique_cluster_id = np.concatenate([unique_ck0, unique_ck1])
-    n = unique_cluster_id.shape[0]
-    n_edges = edges.shape[0]
-    csgraph = coo_array((np.ones(n_edges), (idx_0, idx_1)), shape=(n, n))
-    _, labels = connected_components(csgraph, directed=False)
-    n_components = int(labels.max()) + 1
+CC_COLS = ["transcript_id", "super_grid_label", "grid_version", "cluster_id"]
+CC_ROWS_PER_BUCKET = 50_000_000
+
+
+def grid_connected_components(input_path: str, output_path: str, n_threads: int = 8):
+    """Join the step 3 clusters of the two grid versions into ``ef_cluster_id``.
+
+    Every transcript is in one cluster of each grid version. Grid-0 clusters that share
+    a grid-1 cluster are joined (union-find), and ``ef_cluster_id`` numbers the resulting
+    components. Output: the grid-0 rows with ``_ck`` and ``ef_cluster_id``.
+
+    Memory is about 12 bytes per grid-0 transcript, for each transcript's grid-0 cluster.
+    These are kept in ``transcript_id % n_buckets`` buckets, each sorted by transcript id,
+    so sorting never copies the whole table. Grid 1 is then streamed file by file: a
+    grid-1 cluster lies in one file, so the grid-0 clusters it touches are joined as soon
+    as its file is read.
+    """
+    paths0 = _grid_files(input_path, 0)
+    paths1 = _grid_files(input_path, 1)
+    n_rows0 = ds.dataset(paths0, format="parquet").count_rows() if paths0 else 0
+    n_buckets = max(1, -(-n_rows0 // CC_ROWS_PER_BUCKET))
     logger.info(
-        "grid_connected_components: %d connected components from %d nodes, %d edges",
-        n_components,
-        n,
-        n_edges,
+        "grid_connected_components: %d + %d files, %d grid-0 transcripts in %d buckets",
+        len(paths0),
+        len(paths1),
+        n_rows0,
+        n_buckets,
     )
-    cluster_id2final_label = dict(zip(unique_cluster_id.tolist(), labels.tolist()))
 
+    ## Grid 0: each transcript's cluster number, numbered across files in path order
+    def read0(path):
+        df = pl.read_parquet(path, columns=CC_COLS)
+        local, keys = _local_cluster_index(df)
+        tx = df["transcript_id"].to_numpy()
+        order, starts = _split_by_bucket(tx, n_buckets)
+        return tx[order], local[order], starts, keys
+
+    parts_tx = [[] for _ in range(n_buckets)]
+    parts_cl = [[] for _ in range(n_buckets)]
+    cluster_keys, n0 = [], 0
+    for tx, local, starts, keys in _ordered_map(read0, paths0, n_threads):
+        for b in range(n_buckets):
+            parts_tx[b].append(tx[starts[b] : starts[b + 1]])
+            parts_cl[b].append((local[starts[b] : starts[b + 1]] + n0).astype(np.int32))
+        cluster_keys.append(keys)
+        n0 += keys.shape[0]
+    cluster_keys = np.concatenate(cluster_keys) if cluster_keys else np.zeros(0, np.int64)
+
+    bucket_tx, bucket_cl = [], []
+    for b in range(n_buckets):
+        tx = np.concatenate(parts_tx[b]) if parts_tx[b] else np.zeros(0, np.int64)
+        cl = np.concatenate(parts_cl[b]) if parts_cl[b] else np.zeros(0, np.int32)
+        parts_tx[b] = parts_cl[b] = None
+        order = np.argsort(tx)
+        tx, cl = tx[order], cl[order]
+        if tx.size and np.any(tx[1:] == tx[:-1]):
+            raise ValueError("grid_connected_components: a transcript_id appears twice in grid 0")
+        bucket_tx.append(tx)
+        bucket_cl.append(cl)
+    logger.info("grid_connected_components: %d grid-0 clusters", n0)
+
+    ## Grid 1: join the grid-0 clusters of each grid-1 cluster
+    def read1(path):
+        df = pl.read_parquet(path, columns=CC_COLS)
+        local, keys = _local_cluster_index(df)
+        tx = df["transcript_id"].to_numpy()
+        order, starts = _split_by_bucket(tx, n_buckets)
+        tx, local = tx[order], local[order]
+        cl0 = np.full(tx.shape[0], -1, dtype=np.int64)
+        for b in range(n_buckets):
+            q = tx[starts[b] : starts[b + 1]]
+            if q.size == 0 or bucket_tx[b].size == 0:
+                continue
+            pos = np.minimum(np.searchsorted(bucket_tx[b], q), bucket_tx[b].size - 1)
+            hit = bucket_tx[b][pos] == q
+            cl0[starts[b] : starts[b + 1]][hit] = bucket_cl[b][pos[hit]]
+        found = cl0 >= 0
+        ## unique (grid-1 cluster, grid-0 cluster) pairs, sorted by grid-1 cluster
+        pairs = np.unique(local[found] * max(n0, 1) + cl0[found])
+        return pairs // max(n0, 1), pairs % max(n0, 1), keys.shape[0], int(found.sum())
+
+    parent = np.arange(n0)
+    n1 = n_matched = n_pairs = 0
+    for group, node, k, matched in _ordered_map(read1, paths1, n_threads):
+        _union_within_groups(parent, group, node)
+        n1 += k
+        n_matched += matched
+        n_pairs += group.shape[0]
+    bucket_tx.clear()
+    bucket_cl.clear()
+    root = _find_all_roots(parent)
+    _, ef_cluster_id = np.unique(root, return_inverse=True)
+    logger.info(
+        "grid_connected_components: %d grid-1 clusters, %d transcripts in both grids, "
+        "%d cluster pairs -> %d connected components",
+        n1,
+        n_matched,
+        n_pairs,
+        int(ef_cluster_id.max()) + 1 if n0 else 0,
+    )
+
+    ## Output: grid-0 rows with their component
     logger.info("grid_connected_components: writing output → %s", output_path)
+    mapping = pl.DataFrame(
+        {
+            "_ck": pl.Series(cluster_keys, dtype=pl.Int64),
+            "ef_cluster_id": pl.Series(ef_cluster_id, dtype=pl.Int64),
+        }
+    )
     (
-        pl.scan_parquet(input_path)
+        pl.scan_parquet(paths0)
         .with_columns(ck_encode())
-        .filter(pl.col("grid_version") == 0)
-        .with_columns(pl.col("_ck").replace_strict(cluster_id2final_label).alias("ef_cluster_id"))
+        .join(mapping.lazy(), on="_ck", how="left")
         .sink_parquet(output_path)
     )
     logger.info("grid_connected_components: done")
@@ -595,7 +866,9 @@ def post_process_prepare(
 
     logger.info("Step 4: linking clusters across grid versions")
     step_start = time.perf_counter()
-    grid_connected_components(input_path=temp_path3, output_path=output_fname)
+    grid_connected_components(
+        input_path=temp_path3, output_path=output_fname, n_threads=max(1, n_workers)
+    )
     _log_step("Step 4", step_start, output_fname, timings)
     remove(temp_path3)
 

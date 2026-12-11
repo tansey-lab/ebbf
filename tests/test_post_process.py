@@ -1,5 +1,7 @@
 """Tests for post-processing stages."""
 
+import os
+
 import anndata
 import numpy as np
 import polars as pl
@@ -7,6 +9,7 @@ import pyarrow.dataset as ds
 import pytest
 
 from ebbf.data.st_dataset import STDataset
+from ebbf.inference.infer import DEDUP_SORT_COLS
 from ebbf.inference.post_process import (
     calculate_tx_distances,
     ck_decode_cluster_id,
@@ -16,6 +19,7 @@ from ebbf.inference.post_process import (
     classify_clusters,
     compute_cluster_to_cell_mapping,
     double_grid_and_group,
+    filter_unique_and_remap_tx,
     map_clusters_to_cells,
     post_process_merge,
 )
@@ -499,3 +503,250 @@ def test_post_process_merge_outputs(tmp_path):
     assert (obs.loc["10", "x_centroid"], obs.loc["10", "y_centroid"]) == (0.0, 0.0)
     np.testing.assert_allclose(obs.loc["denovo_3", "x_centroid"], 5.2)
     assert adata.uns["denovo_tx_threshold"] == 3.0
+
+
+def _write_inference_shards(tmp_path, n_tx=5_000, n_shards=3, feature_names=False, seed=0):
+    """Inference-like shards: each transcript appears in 1-4 patches / subsets, with
+    exact distance ties so the patch / subset tie-breakers matter."""
+    rng = np.random.default_rng(seed)
+    copies = rng.integers(1, 5, n_tx)
+    tx_idx = np.repeat(np.arange(n_tx, dtype=np.int64) * 7 + 3, copies)  # sparse ids
+    n = len(tx_idx)
+    gene_idx = rng.integers(0, 5, n)
+    df = pl.DataFrame(
+        {
+            "tx_idx": tx_idx,
+            "tx_x": rng.normal(size=n),
+            "tx_y": rng.normal(size=n),
+            "tx_initial_x": rng.normal(size=n),
+            "tx_initial_y": rng.normal(size=n),
+            "tx_gene_idx": gene_idx,
+            "tx_dist": rng.integers(0, 3, n).astype(np.float32),
+            "patch_idx_0": rng.integers(0, 2, n),
+            "patch_idx_1": rng.integers(0, 2, n),
+            "patch_idx_2": rng.integers(0, 2, n),
+            "subset_idx": rng.integers(0, 50, n),
+            "tx_noise_prob_0": rng.random(n, dtype=np.float32),
+            "tx_noise_prob_1": rng.random(n, dtype=np.float32),
+        }
+    )
+    if feature_names:
+        df = df.with_columns(pl.format("G{}", pl.col("tx_gene_idx")).alias("feature_name"))
+    ## A transcript's copies must be distinguishable by the full sort key, as in inference
+    df = df.unique(subset=["tx_idx", *DEDUP_SORT_COLS[1:]], keep="first").sample(
+        fraction=1.0, shuffle=True, seed=seed
+    )
+    paths = []
+    for i, part in enumerate(np.array_split(np.arange(df.height), n_shards)):
+        paths.append(str(tmp_path / f"part-{i:04d}.parquet"))
+        df[part].write_parquet(paths[-1])
+    return paths, df
+
+
+class TestFilterUniqueAndRemapTx:
+    idx2genes = {i: f"g{i}" for i in range(5)}
+
+    def _reference(self, df):
+        return (
+            df.sort(DEDUP_SORT_COLS)
+            .unique(subset="tx_idx", keep="first")
+            .sort("tx_idx")
+            .select("tx_idx", "tx_x", "tx_y", "tx_dist")
+        )
+
+    @pytest.mark.parametrize("feature_names", [False, True])
+    @pytest.mark.parametrize("rows_per_bucket", [10**9, 2_000, 1])
+    def test_buckets_keep_the_same_copies(self, tmp_path, feature_names, rows_per_bucket):
+        paths, df = _write_inference_shards(tmp_path, feature_names=feature_names)
+        out = str(tmp_path / "out.parquet")
+        filter_unique_and_remap_tx(paths, out, self.idx2genes, rows_per_bucket=rows_per_bucket)
+        got = pl.read_parquet(out).sort("transcript_id")
+
+        ref = self._reference(df)
+        assert got.height == ref.height == df["tx_idx"].n_unique()
+        assert got["transcript_id"].to_list() == ref["tx_idx"].to_list()
+        for a, b in [("x", "tx_x"), ("y", "tx_y"), ("tx_dist", "tx_dist")]:
+            np.testing.assert_array_equal(got[a].to_numpy(), ref[b].to_numpy())
+        assert set(got.columns) >= {"transcript_id", "x", "y", "feature_name", "is_noise"}
+        assert not {"tx_initial_x", "tx_initial_y", *DEDUP_SORT_COLS[1:]} & set(got.columns)
+        prefix = "G" if feature_names else "g"
+        assert got["feature_name"].str.starts_with(prefix).all()
+
+    def test_bucketed_output_matches_single_pass(self, tmp_path):
+        paths, _ = _write_inference_shards(tmp_path, feature_names=True, seed=3)
+        one, many = str(tmp_path / "one.parquet"), str(tmp_path / "many.parquet")
+        filter_unique_and_remap_tx(paths, one, self.idx2genes, rows_per_bucket=10**9)
+        filter_unique_and_remap_tx(paths, many, self.idx2genes, rows_per_bucket=1_000)
+        a = pl.read_parquet(one).sort("transcript_id")
+        b = pl.read_parquet(many).sort("transcript_id")
+        assert a.schema == b.schema
+        assert a.equals(b)
+        ## bucket scratch files are cleaned up
+        assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("dedup-")) == []
+
+
+def _pairs_single_linkage(xy: np.ndarray, epsilon: float) -> np.ndarray:
+    """Reference: connected components over every pair within epsilon."""
+    from scipy.sparse import coo_array
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import KDTree
+
+    n = xy.shape[0]
+    pairs = KDTree(xy).query_pairs(epsilon, output_type="ndarray")
+    if pairs.size == 0:
+        return np.arange(n)
+    graph = coo_array((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    return connected_components(graph, directed=False)[1]
+
+
+def _same_partition(a: np.ndarray, b: np.ndarray) -> bool:
+    n_joint = len(np.unique(np.stack([a, b], axis=1), axis=0))
+    return n_joint == len(np.unique(a)) == len(np.unique(b))
+
+
+class TestSingleLinkage:
+    """The grid version of _single_linkage gives the same clusters as listing all pairs."""
+
+    @pytest.mark.parametrize("seed", range(5))
+    def test_matches_pairs_on_blobs(self, seed):
+        from ebbf.inference.post_process import _single_linkage
+
+        rng = np.random.default_rng(seed)
+        ## Dense blobs (converged cells), loose transcripts, and exact duplicates
+        centers = rng.uniform(0, 60, size=(25, 2))
+        blob = centers[rng.integers(0, 25, 4000)] + rng.normal(0, 0.4, size=(4000, 2))
+        loose = rng.uniform(-5, 65, size=(1500, 2))
+        xy = np.concatenate([blob, loose, blob[:300]])
+        for eps in (0.5, 1.5, 3.0):
+            got = _single_linkage(xy, eps)
+            assert got.dtype == np.int64 and got.shape == (len(xy),)
+            assert _same_partition(got, _pairs_single_linkage(xy, eps))
+
+    def test_chains_at_spacing(self):
+        from ebbf.inference.post_process import _single_linkage
+
+        ## Points spaced just under / over epsilon along lines at several angles
+        eps = 1.5
+        pieces = []
+        for k, angle in enumerate(np.linspace(0, np.pi / 2, 7)):
+            step = eps * (0.999 if k % 2 == 0 else 1.001)
+            t = np.arange(30)[:, None] * step
+            pieces.append(np.array([0.0, 10.0 * k]) + t * [np.cos(angle), np.sin(angle)])
+        xy = np.concatenate(pieces)
+        got = _single_linkage(xy, eps)
+        assert _same_partition(got, _pairs_single_linkage(xy, eps))
+
+    def test_small_inputs(self):
+        from ebbf.inference.post_process import _single_linkage
+
+        assert _single_linkage(np.zeros((0, 2)), 1.5).shape == (0,)
+        assert _single_linkage(np.array([[3.0, 4.0]]), 1.5).tolist() == [0]
+        xy = np.array([[0.0, 0.0], [0.0, 0.0], [5.0, 5.0]])
+        got = _single_linkage(xy, 1.5)
+        assert got[0] == got[1] != got[2]
+
+
+def _old_grid_connected_components(input_path: str) -> pl.DataFrame:
+    """Reference: step 4 as it was (polars join on transcript_id + scipy components)."""
+    from scipy.sparse import coo_array
+    from scipy.sparse.csgraph import connected_components
+
+    part = pl.read_parquet(input_path).with_columns(ck_encode())
+    v0 = part.filter(pl.col("grid_version") == 0).select("transcript_id", ck0="_ck")
+    v1 = part.filter(pl.col("grid_version") == 1).select("transcript_id", ck1="_ck")
+    edges = v0.join(v1, on="transcript_id").select("ck0", "ck1").unique()
+    u0, i0 = np.unique(edges["ck0"].to_numpy(), return_inverse=True)
+    u1, i1 = np.unique(edges["ck1"].to_numpy(), return_inverse=True)
+    n = len(u0) + len(u1)
+    graph = coo_array((np.ones(len(edges)), (i0, i1 + len(u0))), shape=(n, n))
+    _, labels = connected_components(graph, directed=False)
+    mapping = dict(zip(np.concatenate([u0, u1]).tolist(), labels.tolist()))
+    return part.filter(pl.col("grid_version") == 0).with_columns(
+        pl.col("_ck").replace_strict(mapping).alias("ef_cluster_id")
+    )
+
+
+def _write_step3_file(root, grid_version, file_group, tx, sgl, cid):
+    d = os.path.join(root, f"grid_version={grid_version}", f"file_group={file_group}")
+    os.makedirs(d, exist_ok=True)
+    pl.DataFrame(
+        {
+            "transcript_id": pl.Series(tx, dtype=pl.Int64),
+            "x": pl.Series(np.zeros(len(tx)), dtype=pl.Float32),
+            "super_grid_label": pl.Series(sgl, dtype=pl.Int64),
+            "file_group": pl.Series([file_group] * len(tx), dtype=pl.Int32),
+            "grid_version": pl.Series([grid_version] * len(tx), dtype=pl.Int32),
+            "cluster_id": pl.Series(cid, dtype=pl.Int64),
+        }
+    ).write_parquet(os.path.join(d, "data.parquet"))
+
+
+class TestGridConnectedComponents:
+    @pytest.mark.parametrize("rows_per_bucket", [50_000_000, 7_000])
+    def test_matches_join_on_pipeline_output(self, tmp_path, monkeypatch, rows_per_bucket):
+        """Steps 2-3 on clumpy synthetic data with sparse transcript ids, then step 4
+        against the previous join-based version."""
+        import ebbf.inference.post_process as pp
+        from ebbf.inference.post_process import grid_connected_components, grid_level_cluster
+
+        monkeypatch.setattr(pp, "CC_ROWS_PER_BUCKET", rows_per_bucket)
+        rng = np.random.default_rng(0)
+        centers = rng.uniform(0, 400, size=(300, 2))
+        xy = np.concatenate(
+            [
+                centers[rng.integers(0, 300, 30_000)] + rng.normal(0, 2.0, (30_000, 2)),
+                rng.uniform(0, 400, size=(10_000, 2)),
+            ]
+        )
+        tx = rng.choice(10**14, size=len(xy), replace=False)
+        step1 = str(tmp_path / "step1.parquet")
+        pl.DataFrame(
+            {
+                "transcript_id": tx,
+                "x": xy[:, 0].astype(np.float32),
+                "y": xy[:, 1].astype(np.float32),
+                "feature_name": rng.choice(["A", "B"], len(xy)),
+            }
+        ).write_parquet(step1)
+        step2, step3 = str(tmp_path / "step2"), str(tmp_path / "step3")
+        double_grid_and_group(step1, step2, cluster_distance=1.5, min_size=2_000, n_file_groups=7)
+        grid_level_cluster(step2, step3, epsilon=1.5, n_workers=1)
+
+        out = str(tmp_path / "step4.parquet")
+        grid_connected_components(step3, out, n_threads=3)
+        got = pl.read_parquet(out)
+        ref = _old_grid_connected_components(step3)
+
+        assert got.height == ref.height == len(xy)
+        assert set(got.columns) == set(ref.columns)
+        j = got.select("transcript_id", "_ck", a="ef_cluster_id").join(
+            ref.select("transcript_id", "_ck", b="ef_cluster_id"), on="transcript_id"
+        )
+        assert j.height == len(xy)
+        assert (j["_ck"] == j["_ck_right"]).all()
+        n_a, n_b = j["a"].n_unique(), j["b"].n_unique()
+        assert n_a == n_b == j.select("a", "b").n_unique()
+        assert 1 < n_a < len(xy)
+
+    @pytest.mark.parametrize("rows_per_bucket", [50_000_000, 2])
+    def test_links_and_missing_transcripts(self, tmp_path, monkeypatch, rows_per_bucket):
+        """Grid-0 clusters linked through grid 1 (also across files); transcripts that
+        are missing from grid 1 keep their own grid-0 cluster."""
+        import ebbf.inference.post_process as pp
+        from ebbf.inference.post_process import grid_connected_components
+
+        monkeypatch.setattr(pp, "CC_ROWS_PER_BUCKET", rows_per_bucket)
+        root = str(tmp_path / "step3")
+        ## grid 0: file 0 has clusters A={1,2} B={3}; file 1 has C={4,5} D={6} E={7}
+        _write_step3_file(root, 0, 0, [1, 2, 3], [0, 0, 0], [0, 0, 1])
+        _write_step3_file(root, 0, 1, [4, 5, 6, 7], [1, 1, 1, 1], [0, 0, 1, 2])
+        ## grid 1: {2,4} links A-C, {3} alone, {5,6} links C-D; 7 is missing from grid 1
+        _write_step3_file(root, 1, 3, [2, 4, 1], [3, 3, 3], [0, 0, 0])
+        _write_step3_file(root, 1, 4, [3, 5, 6], [4, 4, 4], [5, 7, 7])
+
+        out = str(tmp_path / "step4.parquet")
+        grid_connected_components(root, out, n_threads=2)
+        got = dict(pl.read_parquet(out).select("transcript_id", "ef_cluster_id").iter_rows())
+        assert len(got) == 7
+        assert got[1] == got[2] == got[4] == got[5] == got[6]
+        assert len({got[1], got[3], got[7]}) == 3
