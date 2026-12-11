@@ -3,6 +3,7 @@
     IMPORT MODULES / SUBWORKFLOWS / FUNCTIONS
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
+include { EBBF_CONVERT_ATERA        } from '../modules/local/convert_atera'
 include { EBBF_PREPROCESS           } from '../modules/local/preprocess'
 include { EBBF_TRAIN                } from '../modules/local/train'
 include { EBBF_TRAIN_JOINT          } from '../modules/local/train'
@@ -37,6 +38,16 @@ def globShards(String dir) {
     def matched = file("${dir}/part-*.parquet")
     def as_list = matched instanceof List ? matched : (matched ? [matched] : [])
     return as_list.flatten().findAll { p -> p }
+}
+
+// 10x Atera onboard-analysis output: experiment.spatial and zipped zarr stores, but no
+// transcripts.parquet (an Xenium-style dir) or points/ (an already converted SpatialData zarr).
+def isAteraDir(zarr_dir) {
+    def d = file(zarr_dir)
+    return d.resolve('experiment.spatial').exists() &&
+        d.resolve('transcripts.zarr.zip').exists() &&
+        !d.resolve('transcripts.parquet').exists() &&
+        !d.resolve('points').exists()
 }
 
 /*
@@ -80,6 +91,25 @@ workflow EBBF {
             }
             [ meta.findAll { k, _v -> !(k in overrideKeys()) }, zarr_dir, opts ]
         }
+
+    //
+    // STEP 0b: Convert 10x Atera output (experiment.spatial + *.zarr.zip, no parquet
+    // files) to SpatialData zarr; every later step then reads the converted copy.
+    // Runs for Atera samples whatever stages they skip, since post-processing and
+    // reporting read the input dir too.
+    //
+    ch_input_format = ch_input.branch { _meta, zarr_dir, _opts ->
+        atera: isAteraDir(zarr_dir)
+        other: true
+    }
+    EBBF_CONVERT_ATERA(ch_input_format.atera.map { meta, zarr_dir, _opts -> [ meta, zarr_dir ] })
+    ch_versions = ch_versions.mix(EBBF_CONVERT_ATERA.out.versions.first())
+    ch_input = ch_input_format.other.mix(
+        ch_input_format.atera
+            .map { meta, _zarr_dir, opts -> [ meta, opts ] }
+            .join(EBBF_CONVERT_ATERA.out.zarr, failOnMismatch: true)
+            .map { meta, opts, zarr -> [ meta, zarr, opts ] }
+    )
 
     ch_sample_zarr = ch_input.map { meta, zarr_dir, _opts -> [ meta, zarr_dir ] }
 

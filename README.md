@@ -86,6 +86,16 @@ Xenium boundary files list polygon vertices in `cell_id`, `vertex_x` and `vertex
 | `overlaps_nucleus`                                            | integer | 1 if the transcript lies inside a platform nucleus    |
 | `is_gene`                                                     | boolean | True for gene transcripts. Control probes are ignored |
 
+### 10x Atera output
+
+Atera onboard-analysis output (`experiment.spatial` with `transcripts.zarr.zip`, `cells.zarr.zip` and `cell_feature_matrix.zarr.zip`, and no parquet files) is converted to a SpatialData zarr first:
+
+```bash
+ebbf-convert-atera atera_output/ sample.zarr
+```
+
+The Nextflow pipeline does this itself when a samplesheet row points at an Atera directory. The conversion keeps every decoded transcript with its quality score in `qv`, numbers transcripts as `(grid tile << 32) | row`, since Atera stores no transcript IDs, and keeps the largest nucleus of a cell that has several. The platform's cell-by-gene matrix becomes the SpatialData table that reporting compares against.
+
 ## Outputs
 
 `ef.parquet` has one row per transcript. Its assigned cell is in `ef_cell_id`, which is `UNASSIGNED` for noise. `x_initial` and `y_initial` are the measured position and `x` and `y` are where the flow carried it. `cell_id` is the nucleus nearest the transcript's cluster, not the platform's assignment.

@@ -69,6 +69,7 @@ ebbf-infer = "ebbf.cli.infer:main"
 ebbf-postprocess = "ebbf.cli.post_process:main"
 ebbf-build-boundaries = "ebbf.cli.build_boundaries:main"
 ebbf-reporting = "ebbf.cli.reporting:main"
+ebbf-convert-atera = "ebbf.cli.convert_atera:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
