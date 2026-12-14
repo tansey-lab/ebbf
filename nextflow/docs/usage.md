@@ -112,39 +112,39 @@ Each sample moves on to post-processing as soon as its own inference tasks finis
 
 The model and training settings are named after their keys in the EBB&Flow config, defined in [`src/ebbf/config.py`](../../src/ebbf/config.py). The pipeline writes them into the config each training and inference task uses.
 
-| Parameter                                             | Default      | Config key                                                        |
-| ----------------------------------------------------- | ------------ | ----------------------------------------------------------------- |
-| `--experiment_name`                                   | `ebbf`       | `experiment_name`                                                 |
-| `--patch_size`, `--patch_padding`                     | 100, 10      | `data.patch_size`, `data.patch_padding`                           |
-| `--max_tx`                                            | 32768        | `data.max_tx`                                                     |
-| `--dataset_size`                                      | 100000       | `data.dataset_size`                                               |
-| `--min_nucs`                                          | 5            | `data.min_nucs`                                                   |
-| `--min_tx_factor`, `--max_tx_factor`                  | 0.75, 1.25   | `data.min_tx_factor`, `data.max_tx_factor`                        |
-| `--oversample_tx_factor`                              | 1.5          | `data.oversample_tx_factor`                                       |
-| `--max_nuc_dropout_prob`                              | 0.2          | `data.max_nuc_dropout_prob`                                       |
-| `--triangle_dirichlet_scale`                          | 25.0         | `data.triangle_dirichlet_scale`                                   |
-| `--max_cell_expansion_factor`                         | 1.5          | `data.max_cell_expansion_factor`                                  |
-| `--max_noise_prob`, `--max_noise_scale`               | 0.15, 3.0    | `data.max_noise_prob`, `data.max_noise_scale`                     |
-| `--img_resolution`                                    | 128          | `model.img_resolution`                                            |
-| `--in_channels`, `--model_channels`, `--out_channels` | 64, 128, 192 | `model.in_channels`, `model.model_channels`, `model.out_channels` |
-| `--num_blocks`                                        | 2            | `model.num_blocks`                                                |
-| `--attn_resolutions`                                  | `'32,16'`    | `model.attn_resolutions`                                          |
-| `--channel_mult`                                      | `'1,2,2,4'`  | `model.channel_mult`                                              |
-| `--channel_mult_emb`, `--channels_per_head`           | 4, 64        | `model.channel_mult_emb`, `model.channels_per_head`               |
-| `--dropout`                                           | 0.1          | `model.dropout`                                                   |
-| `--nuc_channel_frac`                                  | 0.05         | `model.nuc_channel_frac`                                          |
-| `--pred_noise`                                        | true         | `model.pred_noise`                                                |
-| `--amp`                                               | null         | `model.amp` for training only: `bf16` autocasts the UNet backbone |
-| `--lr`, `--clip_grad`                                 | 0.0001, 10.0 | `optim.lr`, `optim.clip_grad`                                     |
-| `--batch_size`                                        | 64           | `train.batch_size`, also the inference batch size                 |
-| `--n_epochs`                                          | 350          | `train.n_epochs`                                                  |
-| `--grad_accum_steps`                                  | 2            | `train.grad_accum_steps`                                          |
-| `--time_skew`                                         | 2.0          | `train.time_skew`                                                 |
-| `--noise_scale_factor`                                | 1.0          | `train.noise_scale_factor`                                        |
+| Parameter                                             | Default      | Config key                                                                                  |
+| ----------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------- |
+| `--experiment_name`                                   | `ebbf`       | `experiment_name`                                                                           |
+| `--patch_size`, `--patch_padding`                     | 100, 10      | `data.patch_size`, `data.patch_padding`                                                     |
+| `--max_tx`                                            | 32768        | `data.max_tx`                                                                               |
+| `--dataset_size`                                      | 100000       | `data.dataset_size`                                                                         |
+| `--min_nucs`                                          | 5            | `data.min_nucs`                                                                             |
+| `--min_tx_factor`, `--max_tx_factor`                  | 0.75, 1.25   | `data.min_tx_factor`, `data.max_tx_factor`                                                  |
+| `--oversample_tx_factor`                              | 1.5          | `data.oversample_tx_factor`                                                                 |
+| `--max_nuc_dropout_prob`                              | 0.2          | `data.max_nuc_dropout_prob`                                                                 |
+| `--triangle_dirichlet_scale`                          | 25.0         | `data.triangle_dirichlet_scale`                                                             |
+| `--max_cell_expansion_factor`                         | 1.5          | `data.max_cell_expansion_factor`                                                            |
+| `--max_noise_prob`, `--max_noise_scale`               | 0.15, 3.0    | `data.max_noise_prob`, `data.max_noise_scale`                                               |
+| `--img_resolution`                                    | 128          | `model.img_resolution`                                                                      |
+| `--in_channels`, `--model_channels`, `--out_channels` | 64, 128, 192 | `model.in_channels`, `model.model_channels`, `model.out_channels`                           |
+| `--num_blocks`                                        | 2            | `model.num_blocks`                                                                          |
+| `--attn_resolutions`                                  | `'32,16'`    | `model.attn_resolutions`                                                                    |
+| `--channel_mult`                                      | `'1,2,2,4'`  | `model.channel_mult`                                                                        |
+| `--channel_mult_emb`, `--channels_per_head`           | 4, 64        | `model.channel_mult_emb`, `model.channels_per_head`                                         |
+| `--dropout`                                           | 0.1          | `model.dropout`                                                                             |
+| `--nuc_channel_frac`                                  | 0.05         | `model.nuc_channel_frac`                                                                    |
+| `--pred_noise`                                        | true         | `model.pred_noise`                                                                          |
+| `--amp`                                               | null         | `model.amp` for training only: `bf16` autocasts the UNet backbone                           |
+| `--lr`, `--clip_grad`                                 | 0.0001, 10.0 | `optim.lr`, `optim.clip_grad`                                                               |
+| `--batch_size`                                        | 64           | `train.batch_size`, also the inference batch size                                           |
+| `--n_epochs`                                          | 350          | `train.n_epochs`                                                                            |
+| `--grad_accum_steps`                                  | 2            | `train.grad_accum_steps`                                                                    |
+| `--time_skew`                                         | 2.0          | `train.time_skew`                                                                           |
+| `--noise_scale_factor`                                | 1.0          | `train.noise_scale_factor`                                                                  |
 | `--train_num_workers`                                 | 8            | `train.num_workers`, per GPU. Training requests `train_gpus × (train_num_workers + 2)` cpus |
-| `--wandb_enabled`                                     | false        | `train.wandb_enabled`. Pass the key with `--wandb_api_key`        |
-| `--infer_device`                                      | `auto`       | `infer.device`: `auto`, `cuda`, `mps` or `cpu`                    |
-| `--infer_atol`, `--infer_rtol`                        | 1e-5, 1e-5   | `infer.atol`, `infer.rtol`                                        |
+| `--wandb_enabled`                                     | false        | `train.wandb_enabled`. Pass the key with `--wandb_api_key`                                  |
+| `--infer_device`                                      | `auto`       | `infer.device`: `auto`, `cuda`, `mps` or `cpu`                                              |
+| `--infer_atol`, `--infer_rtol`                        | 1e-5, 1e-5   | `infer.atol`, `infer.rtol`                                                                  |
 
 Lists are written as comma-separated strings, as in `--attn_resolutions '32,16'`. Config keys not listed here keep the package defaults. Inference must use the model settings the weights were trained with, so keep the model parameters unchanged when passing `--model_weights` from another run.
 
@@ -153,8 +153,7 @@ Lists are written as comma-separated strings, as in `--attn_resolutions '32,16'`
 | Parameter            | Default | Meaning                                                            |
 | -------------------- | ------- | ------------------------------------------------------------------ |
 | `--cluster_distance` | 1.5     | Single-linkage distance for clustering final positions, in microns |
-| `--reporting`        | true    | Write the comparison reports                                       |
-| `--viz_patch_size`   | 500     | Size of each boundary PDF patch, in microns                        |
+| `--reporting`        | true    | Write the comparison plots                                         |
 
 Other post-processing options, such as `--cd_cutoff` and `--min_tx_count`, keep the `ebbf-postprocess` defaults. To change them, pass them as module arguments in a custom config.
 

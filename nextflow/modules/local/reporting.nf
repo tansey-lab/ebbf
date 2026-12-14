@@ -3,27 +3,26 @@ process EBBF_REPORTING {
     label 'process_high'
 
     input:
-    tuple val(meta), path(anndata_file), path(ebbf_boundaries), path(zarr_dir), path(stdata)
+    // checkpoint is [] for samples that reuse inference shards (no model in this run);
+    // the training-loss plot is then skipped.
+    tuple val(meta), path(anndata_file), path(ebbf_parquet), path(zarr_dir), path(checkpoint)
 
     output:
-    tuple val(meta), path("*.html")               , emit: reports
-    tuple val(meta), path("ellipse_clusters.html"), emit: ellipse_clusters
-    // narrow to the specific output filename — the staged input ebbf.h5ad lives
-    // in the same workdir and would otherwise match a `*.h5ad` glob.
-    tuple val(meta), path("adata_diff.h5ad"), emit: diff_anndata, optional: true
-    tuple val(meta), path("*.pdf")          , emit: visualizations, optional: true
-    path "versions.yml"                     , emit: versions
+    // one file per plot: PDF by default, PNG with ext.args '--plot_format png'
+    tuple val(meta), path("[0-9][0-9]_*.{pdf,png}"), emit: plots
+    tuple val(meta), path("report.pdf"), emit: report
+    path "versions.yml"                , emit: versions
 
     script:
     def args = task.ext.args ?: ''
+    def checkpoint_arg = checkpoint ? "--checkpoint ${checkpoint}" : ''
     """
     ebbf-reporting \\
         ${anndata_file} \\
+        --ebbf_tx ${ebbf_parquet} \\
         --xenium_dir ${zarr_dir} \\
+        ${checkpoint_arg} \\
         --output_dir . \\
-        --ebbf_boundaries ${ebbf_boundaries} \\
-        --viz_patch_size ${params.viz_patch_size} \\
-        --stdata ${stdata} \\
         ${args}
 
     cat <<-END_VERSIONS > versions.yml

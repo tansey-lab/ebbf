@@ -51,17 +51,17 @@ ebbf-postprocess full work/infer/part-*.parquet \
 Every command prints its options with `--help`.
 
 - **Preprocess.** `--transcripts_output` defaults to `transcripts.parquet` in the current directory. Diagnostic plots and a summary report go to `plots/` beside `--output`. By default the tissue is found by DBSCAN on nucleus centroids. Pass `--shapefile` with a shapefile, GeoJSON or GeoParquet of tissue polygons to use your own.
-- **Train.** Writes `chkpoint.pt` every epoch and `config.yaml`, the full configuration with defaults filled in. `--resume_from` continues from a checkpoint. Metrics go to Weights & Biases unless `train.wandb_enabled` is false, and the run is logged offline when `WANDB_API_KEY` is unset.
+- **Train.** Writes `chkpoint.pt` every epoch, `loss_history.csv` with the mean losses of each epoch (also kept in the checkpoint) and `config.yaml`, the full configuration with defaults filled in. `--resume_from` continues from a checkpoint. Metrics go to Weights & Biases unless `train.wandb_enabled` is false, and the run is logged offline when `WANDB_API_KEY` is unset.
 - **Infer.** Use the `config.yaml` that training wrote, since the model settings must match the weights. The tiling boxes are split into `--n_workers` shards and each run writes `part-<worker_id>.parquet`. Run one process per worker ID to spread a large sample over several GPUs. A run whose output already exists exits unless `--overwrite` is passed.
 - **Post-process.** `full` runs on one machine. The `prepare`, `map` and `merge` subcommands split the same work so the mapping can run in parallel, which is how the Nextflow pipeline runs it.
 
-Two optional commands follow. `ebbf-build-boundaries` writes a GeoParquet polygon around each cluster of transcripts, and `ebbf-reporting` writes HTML reports and boundary PDFs comparing EBB&Flow with the platform segmentation.
+Two optional commands follow. `ebbf-build-boundaries` writes a GeoParquet polygon around each cluster of transcripts, and `ebbf-reporting` writes static plots (one PDF per plot plus a combined `report.pdf`) comparing EBB&Flow with the platform segmentation. `--checkpoint` adds the training loss curves, and `--plot_format png` writes PNGs instead.
 
 ```bash
 ebbf-build-boundaries --ef_tx ef.parquet --original_transcripts work/transcripts.parquet \
     --output cell_boundaries_ebbf.parquet
-ebbf-reporting ef.h5ad --xenium_dir sample.zarr --ebbf_boundaries cell_boundaries_ebbf.parquet \
-    --stdata work/stdata.npz --output_dir reports
+ebbf-reporting ef.h5ad --ebbf_tx ef.parquet --xenium_dir sample.zarr \
+    --checkpoint model/chkpoint.pt --output_dir reports
 ```
 
 ## Input data

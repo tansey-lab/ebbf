@@ -70,8 +70,12 @@ class Trainer:
         is_distributed: bool = False,
         is_main_process: bool = True,
         genes: "list[str] | None" = None,
+        loss_history: "list[dict] | None" = None,
     ) -> None:
         self.device = device
+        ## Per-epoch mean losses, carried across resumes in the checkpoint so reporting
+        ## can plot the full training curve without wandb.
+        self.loss_history: list[dict] = list(loss_history or [])
         ## Gene panel the model's gene embedding is indexed by; saved in every checkpoint
         ## so inference can map any slide's genes onto it.
         self.genes: list[str] | None = [str(g) for g in genes] if genes is not None else None
@@ -228,6 +232,8 @@ class Trainer:
         if self.is_distributed:
             self.train_dataloader.sampler.set_epoch(epoch)
         epoch_loss = 0.0
+        epoch_vloss = 0.0
+        epoch_nloss = 0.0
         n_batches = len(self.train_dataloader)
 
         # Use tqdm for progress tracking on main process
@@ -250,18 +256,42 @@ class Trainer:
                         log_dict["Noise loss (step)"] = nloss
                     self.run.log(log_dict)
                 epoch_loss += loss / n_batches
+                epoch_vloss += vloss / n_batches
+                if nloss is not None:
+                    epoch_nloss += nloss / n_batches
                 if hasattr(pbar, "set_postfix"):
                     pbar.set_postfix(loss=f"{loss:.4f}")
 
         if self.is_main_process:
             if self.wandb_enabled:
                 self.run.log({"Train loss (epoch)": epoch_loss, "Epoch": epoch})
+            self._record_epoch_loss(
+                epoch, epoch_loss, epoch_vloss, epoch_nloss if self.pred_noise else None
+            )
+
+    def _record_epoch_loss(self, epoch, loss, vloss, nloss):
+        ## A resumed run repeats the epoch it was interrupted in; keep the latest value.
+        self.loss_history = [h for h in self.loss_history if h["epoch"] != epoch]
+        self.loss_history.append(
+            {
+                "epoch": int(epoch),
+                "loss": float(loss),
+                "velocity_loss": float(vloss),
+                "noise_loss": None if nloss is None else float(nloss),
+            }
+        )
+        with open(os.path.join(self.output_dir, "loss_history.csv"), "w") as f:
+            f.write("epoch,loss,velocity_loss,noise_loss\n")
+            for h in self.loss_history:
+                nl = "" if h["noise_loss"] is None else h["noise_loss"]
+                f.write(f"{h['epoch']},{h['loss']},{h['velocity_loss']},{nl}\n")
 
     def _save_checkpoint(self, epoch):
         to_save = {
             "model": self._get_model_module().state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "epoch": epoch,
+            "loss_history": self.loss_history,
         }
         if self.genes is not None:
             to_save["genes"] = self.genes
@@ -336,6 +366,7 @@ def main_distributed(
 
     # Restore optimizer state and get start epoch if resuming from checkpoint
     start_epoch = 0
+    loss_history = None
     if resume_from:
         ckpt = torch.load(resume_from, map_location=device)
         ## Adam moments of a legacy per-cell-type nucleus embedding don't fit the single
@@ -348,6 +379,7 @@ def main_distributed(
             start_epoch = ckpt["epoch"] + 1
             if rank == 0:
                 logger.info(f"Resuming from epoch {start_epoch}")
+        loss_history = ckpt.get("loss_history")
 
     trainer = Trainer(
         config=config,
@@ -359,6 +391,7 @@ def main_distributed(
         is_distributed=True,
         is_main_process=(rank == 0),
         genes=list(genes),
+        loss_history=loss_history,
     )
     trainer.train(start_epoch=start_epoch, resume_from=resume_from)
     destroy_process_group()
@@ -399,6 +432,7 @@ def main_single(
 
     # Restore optimizer state and get start epoch if resuming from checkpoint
     start_epoch = 0
+    loss_history = None
     if resume_from:
         ckpt = torch.load(resume_from, map_location=device)
         ## Adam moments of a legacy per-cell-type nucleus embedding don't fit the single
@@ -409,6 +443,7 @@ def main_single(
         if "epoch" in ckpt:
             start_epoch = ckpt["epoch"] + 1
             logger.info(f"Resuming from epoch {start_epoch}")
+        loss_history = ckpt.get("loss_history")
 
     trainer = Trainer(
         config=config,
@@ -420,6 +455,7 @@ def main_single(
         is_distributed=False,
         is_main_process=True,
         genes=list(genes),
+        loss_history=loss_history,
     )
     trainer.train(start_epoch=start_epoch, resume_from=resume_from)
 
