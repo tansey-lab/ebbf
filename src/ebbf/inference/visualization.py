@@ -148,18 +148,38 @@ def _resolve_orig_lf(original_tx_fname: str):
 # Transcripts read into memory at once: one bucket of clusters (cluster-id hash), ~24 bytes a row.
 BOUNDARY_ROWS_PER_BUCKET = 150_000_000
 
-# Set in the parent before forking the worker pool, so workers read them without copies.
-_BND_PTS: np.ndarray | None = None
-_BND_STARTS: np.ndarray | None = None
 
-
-def _polygons_for_range(bounds: tuple[int, int]) -> list[tuple[int, Polygon | None, str]]:
-    """Build polygons for clusters bounds[0]..bounds[1]-1 of the current bucket."""
+def _polygons_for_slice(
+    pts: np.ndarray, starts: np.ndarray, k0: int
+) -> list[tuple[int, Polygon | None, str]]:
+    """Build polygons for clusters k0, k0+1, ...; cluster k0+j is pts[starts[j]:starts[j+1]]."""
     out = []
-    for k in range(bounds[0], bounds[1]):
-        poly, method = _polygon_for_cluster(_BND_PTS[_BND_STARTS[k] : _BND_STARTS[k + 1]])
-        out.append((k, poly, method))
+    for j in range(len(starts) - 1):
+        poly, method = _polygon_for_cluster(pts[starts[j] : starts[j + 1]])
+        out.append((k0 + j, poly, method))
     return out
+
+
+def _polygons_for_task(
+    task: tuple[str, int, int, np.ndarray],
+) -> list[tuple[int, Polygon | None, str]]:
+    """Pool task: attach to the bucket's points in shared memory and build a range of clusters.
+
+    Attaches per task (one mmap) rather than caching the handle, so no worker
+    keeps a finished bucket's block mapped after the parent unlinks it.
+    """
+    from multiprocessing import shared_memory
+
+    shm_name, n_pts, k0, starts = task
+    shm = shared_memory.SharedMemory(name=shm_name)
+    pts = None
+    try:
+        pts = np.ndarray((n_pts, 2), dtype=np.float64, buffer=shm.buf)
+        return _polygons_for_slice(pts, starts, k0)
+    finally:
+        # Drop the view before closing, or close() fails on the exported buffer.
+        pts = None
+        shm.close()
 
 
 def _n_available_cpus() -> int:
@@ -186,17 +206,20 @@ def build_ebbf_boundaries_to_parquet(
     clusters by cluster-id hash, so at most ~BOUNDARY_ROWS_PER_BUCKET rows are
     in memory. Each bucket is sorted by cluster id, and its clusters are split
     into tasks of `chunk_size` clusters, built in parallel by `n_workers`
-    forked processes (default: all CPUs available to this process). Each
-    bucket is written to a part file; the parts are concatenated into
-    `output_path` at the end.
+    spawned processes (default: all CPUs available to this process). The
+    bucket's positions are written into one shared-memory block that the
+    workers read without copying. Each bucket is written to a part file; the
+    parts are concatenated into `output_path` at the end.
+
+    Workers are started with `spawn`, not `fork`: forking after Polars has
+    run can copy locks held by its threads and hang the workers.
 
     Returns the number of polygons written.
     """
     import multiprocessing
+    from multiprocessing import shared_memory
 
     import polars as pl
-
-    global _BND_PTS, _BND_STARTS
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,7 +259,8 @@ def build_ebbf_boundaries_to_parquet(
 
     counts = {"raster_density": 0, "convex_hull": 0, "failed": 0}
     part_paths: list[Path] = []
-    ctx = multiprocessing.get_context("fork") if n_workers > 1 else None
+    pool = None
+    pool_ok = False
 
     try:
         for bucket in range(n_buckets):
@@ -244,44 +268,51 @@ def build_ebbf_boundaries_to_parquet(
             if n_buckets > 1:
                 lf = lf.filter(pl.col("ef_cluster_id").hash(seed=0) % n_buckets == bucket)
             df = lf.collect(engine="streaming").sort("ef_cluster_id", maintain_order=True)
-            cid = df.get_column("ef_cluster_id").to_numpy()
-            _BND_PTS = np.column_stack(
-                [
-                    df.get_column("x_location").to_numpy().astype(float),
-                    df.get_column("y_location").to_numpy().astype(float),
-                ]
-            )
-            del df
-            if len(cid) == 0:
+            n_pts = len(df)
+            if n_pts == 0:
                 continue
+            cid = df.get_column("ef_cluster_id").to_numpy()
             first = np.flatnonzero(np.r_[True, cid[1:] != cid[:-1]])
             cluster_ids = cid[first]
-            _BND_STARTS = np.append(first, len(cid))
+            starts = np.append(first, n_pts)
             del cid
             n_cl = len(cluster_ids)
             logger.info(
                 "Bucket %d/%d: %d transcripts, %d clusters",
                 bucket + 1,
                 n_buckets,
-                len(_BND_PTS),
+                n_pts,
                 n_cl,
             )
+            ranges = [(i, min(i + chunk_size, n_cl)) for i in range(0, n_cl, chunk_size)]
 
-            tasks = [(i, min(i + chunk_size, n_cl)) for i in range(0, n_cl, chunk_size)]
-            ids_out, geoms, methods = [], [], []
-            with tqdm(
-                total=n_cl,
-                desc=f"Building boundaries ({bucket + 1}/{n_buckets})",
-                unit="cluster",
-                mininterval=30,
-            ) as pbar:
-                if ctx is None:
-                    results = map(_polygons_for_range, tasks)
-                    pool = None
+            shm = None
+            if n_workers > 1 and len(ranges) > 1:
+                shm = shared_memory.SharedMemory(create=True, size=n_pts * 2 * 8)
+                pts = np.ndarray((n_pts, 2), dtype=np.float64, buffer=shm.buf)
+            else:
+                pts = np.empty((n_pts, 2), dtype=np.float64)
+            try:
+                pts[:, 0] = df.get_column("x_location").to_numpy()
+                pts[:, 1] = df.get_column("y_location").to_numpy()
+                del df
+
+                if shm is None:
+                    results = (_polygons_for_slice(pts, starts[i : j + 1], i) for i, j in ranges)
                 else:
-                    pool = ctx.Pool(min(n_workers, len(tasks)))
-                    results = pool.imap(_polygons_for_range, tasks)
-                try:
+                    if pool is None:
+                        ctx = multiprocessing.get_context("spawn")
+                        pool = ctx.Pool(min(n_workers, len(ranges)))
+                    tasks = [(shm.name, n_pts, i, starts[i : j + 1]) for i, j in ranges]
+                    results = pool.imap(_polygons_for_task, tasks)
+
+                ids_out, geoms, methods = [], [], []
+                with tqdm(
+                    total=n_cl,
+                    desc=f"Building boundaries ({bucket + 1}/{n_buckets})",
+                    unit="cluster",
+                    mininterval=30,
+                ) as pbar:
                     for res in results:
                         for k, poly, method in res:
                             if poly is None:
@@ -292,11 +323,12 @@ def build_ebbf_boundaries_to_parquet(
                                 geoms.append(poly)
                                 methods.append(method)
                         pbar.update(len(res))
-                finally:
-                    if pool is not None:
-                        pool.close()
-                        pool.join()
-            _BND_PTS = _BND_STARTS = None
+            finally:
+                # Drop the view before closing, or close() fails on the exported buffer.
+                del pts
+                if shm is not None:
+                    shm.close()
+                    shm.unlink()
 
             if geoms:
                 gdf_part = gpd.GeoDataFrame(
@@ -315,6 +347,11 @@ def build_ebbf_boundaries_to_parquet(
                 del gdf_part
             del ids_out, geoms, methods
             gc.collect()
+
+        if pool is not None:
+            pool.close()
+            pool.join()
+            pool_ok = True
 
         n_total = counts["raster_density"] + counts["convex_hull"]
         logger.info(
@@ -335,7 +372,9 @@ def build_ebbf_boundaries_to_parquet(
         logger.info("Wrote %s (%d polygons)", output_path, len(gdf_full))
         return len(gdf_full)
     finally:
-        _BND_PTS = _BND_STARTS = None
+        if pool is not None and not pool_ok:
+            pool.terminate()
+            pool.join()
         shutil.rmtree(parts_dir, ignore_errors=True)
 
 
