@@ -20,8 +20,14 @@ def main():
     parser.add_argument(
         "--chunk_size",
         type=int,
-        default=10000,
-        help="Number of ef clusters to process per chunk",
+        default=1000,
+        help="Number of ef clusters per parallel task",
+    )
+    parser.add_argument(
+        "--n_workers",
+        type=int,
+        default=None,
+        help="Worker processes for building polygons (default: all CPUs available)",
     )
     args = parser.parse_args()
 
@@ -36,6 +42,7 @@ def main():
         original_tx_fname=args.original_transcripts,
         output_path=out,
         chunk_size=args.chunk_size,
+        n_workers=args.n_workers,
     )
     if n == 0:
         raise SystemExit("No boundaries built; nothing to write")
