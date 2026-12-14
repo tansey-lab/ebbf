@@ -137,6 +137,10 @@ class ModelConfig:
     """Whether to predict a noise/garbage transcript classification head (3rd output channel).
     Requires out_channels to be divisible by 3."""
 
+    amp: str | None = None
+    """Mixed precision for the UNet backbone: null (float32) or 'bf16'.
+    Rasterization, the per-transcript decoder and the losses always run in float32."""
+
 
 @dataclass
 class OptimConfig:

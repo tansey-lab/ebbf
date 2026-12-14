@@ -134,6 +134,7 @@ The model and training settings are named after their keys in the EBB&Flow confi
 | `--dropout`                                           | 0.1          | `model.dropout`                                                   |
 | `--nuc_channel_frac`                                  | 0.05         | `model.nuc_channel_frac`                                          |
 | `--pred_noise`                                        | true         | `model.pred_noise`                                                |
+| `--amp`                                               | null         | `model.amp` for training only: `bf16` autocasts the UNet backbone |
 | `--lr`, `--clip_grad`                                 | 0.0001, 10.0 | `optim.lr`, `optim.clip_grad`                                     |
 | `--batch_size`                                        | 64           | `train.batch_size`, also the inference batch size                 |
 | `--n_epochs`                                          | 350          | `train.n_epochs`                                                  |

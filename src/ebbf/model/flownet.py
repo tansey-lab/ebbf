@@ -6,6 +6,12 @@ from omegaconf import OmegaConf
 from ebbf.data.utils import segmented_sum
 from ebbf.model.unet import DhariwalUNet
 
+_AMP_DTYPES: dict[str | None, torch.dtype | None] = {
+    None: None,
+    "none": None,
+    "bf16": torch.bfloat16,
+}
+
 
 class GridEncoder(nn.Module):
     def __init__(
@@ -266,6 +272,20 @@ class TxFlowUNet(nn.Module):
 
         self.eps = 1e-4
 
+        ## Optional autocast for the UNet backbone (no effect on parameters or checkpoints);
+        ## the encoders, decoder and losses stay in float32.
+        amp = config.model.get("amp", None)
+        if amp not in _AMP_DTYPES:
+            raise ValueError(f"model.amp must be one of {list(_AMP_DTYPES)}, got {amp!r}")
+        self.amp_dtype: torch.dtype | None = _AMP_DTYPES[amp]
+
+    def _run_backbone(self, fn, x: torch.Tensor, t: torch.Tensor, **kwargs) -> torch.Tensor:
+        if self.amp_dtype is None:
+            return fn(x, t, **kwargs)
+        with torch.autocast(device_type=x.device.type, dtype=self.amp_dtype):
+            out = fn(x, t, **kwargs)
+        return out.float()
+
     def forward(
         self,
         gene_idx: torch.Tensor,  ## L
@@ -333,7 +353,7 @@ class TxFlowUNet(nn.Module):
             nuc_ellipse_seqlens=nuc_ellipse_seqlens,
             nuc_seqlens=nuc_seqlens,
         )
-        return self.unet(x, t)
+        return self._run_backbone(self.unet, x, t)
 
     def bottleneck(
         self,
@@ -359,7 +379,7 @@ class TxFlowUNet(nn.Module):
             nuc_ellipse_seqlens=nuc_ellipse_seqlens,
             nuc_seqlens=nuc_seqlens,
         )
-        h = self.unet.encode(x, t, include_mid=include_mid)
+        h = self._run_backbone(self.unet.encode, x, t, include_mid=include_mid)
         if pool == "mean":
             h = h.mean(dim=(-2, -1))
         elif pool == "meanmax":

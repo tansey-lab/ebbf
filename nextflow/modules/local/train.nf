@@ -107,6 +107,7 @@ model:
   nuc_channel_frac: ${params.nuc_channel_frac}
   splat: true
   pred_noise: ${params.pred_noise}
+  amp: ${params.amp ?: 'null'}
 
 optim:
   optimizer: AdamW
