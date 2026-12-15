@@ -65,6 +65,34 @@ class TestGenePanel:
         with pytest.raises(ValueError, match="not in the checkpoint"):
             build_gene_panel([make_stdata(["A", "Q"])], base_panel=["A", "B"])
 
+    def test_base_panel_missing_gene_dropped_when_allowed(self):
+        s = make_stdata(["A", "Q"])
+        panel = build_gene_panel([s], base_panel=["A", "B"], drop_unknown=True)
+        assert list(panel) == ["A", "B"]
+
+    def test_unknown_genes_still_raise_in_get_nuc_dataset_by_default(self):
+        with pytest.raises(ValueError, match="Genes not in panel"):
+            make_stdata(["A", "Q"]).get_nuc_dataset(**NUC_KW, gene_panel=np.array(["A", "B"]))
+
+    def test_drop_unknown_genes_removes_counts_and_totals(self):
+        s = make_stdata(["A", "Q", "B"])
+        panel = np.array(["B", "A"])
+        d = s.get_nuc_dataset(**NUC_KW, gene_panel=panel, drop_unknown_genes=True)
+        assert d.n_genes == 2
+        # totals lose exactly the dropped gene's counts
+        q = np.zeros(s.n_nuclei)
+        is_q = s.nuc_countmat_gene_idx == 1
+        np.add.at(q, s.nuc_countmat_nuc_idx[is_q], s.nuc_countmat_counts[is_q])
+        expected = np.asarray(s.nuc_total_tx_counts) - q
+        assert np.allclose(d.nuc2total_gene_count.numpy(), expected)
+        # probabilities renormalise over the kept genes, mapped by name
+        idx = torch.arange(s.n_nuclei)
+        g, p, lengths = d.nuc2gene_probs.slice_rows_sequence(idx)
+        assert set(panel[g.numpy()]) == {"A", "B"}
+        rows = torch.repeat_interleave(idx, lengths)
+        row_sums = torch.zeros(s.n_nuclei, dtype=p.dtype).index_add_(0, rows, p)
+        assert torch.allclose(row_sums, torch.ones_like(row_sums))
+
     def test_remap_preserves_probabilities_by_name(self):
         s = make_stdata(["B", "D"])
         panel = np.array(["A", "B", "C", "D"])

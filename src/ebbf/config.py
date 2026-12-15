@@ -60,6 +60,12 @@ class DataConfig:
     max_noise_scale: float = 3.0
     """Maximum scale of noise to add."""
 
+    drop_unknown_genes: bool = False
+    """When fine-tuning from a checkpoint, leave out training-data genes that are not in
+    the checkpoint's gene panel (the panel cannot grow) instead of raising. Their
+    transcripts are removed from each nucleus's counts, as inference leaves genes the
+    model never saw unassigned."""
+
     max_garbage_prob: float = 0.2
     """
     Maximum per-patch probability that a transcript is

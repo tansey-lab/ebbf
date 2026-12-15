@@ -63,7 +63,10 @@ def instantiate_train_dataloader(
         raise ValueError("At least one training dataset is required")
 
     stdatas = [STDataset.load(p) for p in dataset_paths]
-    panel = build_gene_panel(stdatas, base_panel=checkpoint_gene_panel(resume_from))
+    drop_unknown = bool(getattr(config.data, "drop_unknown_genes", False))
+    panel = build_gene_panel(
+        stdatas, base_panel=checkpoint_gene_panel(resume_from), drop_unknown=drop_unknown
+    )
     config.n_genes = int(len(panel))
 
     nuc_kwargs = dict(
@@ -72,6 +75,7 @@ def instantiate_train_dataloader(
         dataset_size=int(config.data.dataset_size),
         min_nucs=int(config.data.min_nucs),
         gene_panel=panel,
+        drop_unknown_genes=drop_unknown,
     )
     if len(stdatas) == 1:
         dataset = stdatas[0].get_nuc_dataset(**nuc_kwargs)

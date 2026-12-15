@@ -63,6 +63,13 @@
                     "help_text": "Only applies when model_weights is set. When true, runs training with --resume_from pointing to the provided weights. When false, skips training entirely.",
                     "fa_icon": "fas fa-redo"
                 },
+                "drop_unknown_genes": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When resuming training from model_weights, train without genes missing from the checkpoint's gene panel.",
+                    "help_text": "A checkpoint's gene panel cannot grow, so by default fine-tuning on a slide with genes the checkpoint never saw fails. With this set, those genes' transcripts are removed from each nucleus's counts during training, and inference leaves them unassigned.",
+                    "fa_icon": "fas fa-filter"
+                },
                 "preprocess_dir": {
                     "type": "string",
                     "format": "directory-path",
