@@ -819,12 +819,14 @@ def plot_genes_pct_category(genes: pd.DataFrame, category: str, report: _Report,
         f"Top {len(pct)} genes by % of transcripts in {where}\n"
         f"(genes with ≥{min_gene_tx} transcripts; labels: in {where} / total)",
     )
+    ## Fragments hold a few % of any gene at most: a fixed 0-100 axis would flatten
+    ## the bars, so the axis keeps 0-100 only when some gene is past half.
     _bar_count_labels(
         ax,
         pct.to_numpy(),
         g.loc[pct.index, f"n_{category}"],
         g.loc[pct.index, "n_tx"],
-        percent_axis=True,
+        percent_axis=bool(len(pct)) and pct.max() > 50,
     )
     name = "no_cell" if category == NO_CELL else category
     report.save(fig, f"genes_pct_{name}")
@@ -853,9 +855,10 @@ def plot_genes_nuclear_vs_denovo(
     hi = max(float(x.max()), float(y.max()), 1e-6) * 1.05
     ax.plot([0, hi], [0, hi], ls="--", lw=0.8, color="#555555", label="y = x")
     ## Labelled genes often sit on top of each other, so their labels are stacked in a
-    ## column beside them (upper left: above-left; lower right: right), with leader lines.
+    ## column beside them (upper left: above-right, clear of the y axis; lower right:
+    ## right), with leader lines.
     for idx, color, dx, dy0, ha in [
-        (upper_left, COLORS[DENOVO], -40, 30, "right"),
+        (upper_left, COLORS[DENOVO], 40, 40, "left"),
         (lower_right, COLORS[NUCLEAR], 30, 40, "left"),
     ]:
         ax.scatter(x[idx], y[idx], s=18, color=color, zorder=3)
