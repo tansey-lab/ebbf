@@ -1,8 +1,8 @@
 """
 Reporting: static plots comparing EBBF with the platform (default) segmentation.
 
-Each plot is written as its own PDF (or PNG) into ``output_dir`` and also collected,
-in order, into ``report.pdf``. Inputs:
+Each plot is written as its own PDF (or PNG) into ``output_dir/plots`` and also
+collected, in the order drawn, into ``output_dir/report.pdf``. Inputs:
 
 * the EBBF AnnData (only its cell metadata is read),
 * the EBBF transcript table (``ebbf.parquet``: each transcript's EBBF cell and how
@@ -81,7 +81,7 @@ PLOT_FORMATS = ("pdf", "png")
 
 
 class _Report:
-    """Writes each figure as ``<name>.<fmt>`` and appends it to ``report.pdf``.
+    """Writes each figure as ``plots/<name>.<fmt>`` and appends it to ``report.pdf``.
 
     Spatial maps are images, so in a PDF they are embedded as rasters at ``dpi``;
     everything else stays vector."""
@@ -90,12 +90,14 @@ class _Report:
         if fmt not in PLOT_FORMATS:
             raise ValueError(f"plot format must be one of {PLOT_FORMATS}, got {fmt!r}")
         self.dir = Path(output_dir)
+        self.plot_dir = self.dir / "plots"
+        self.plot_dir.mkdir(parents=True, exist_ok=True)
         self.fmt = fmt
         self.dpi = dpi
         self.pdf = PdfPages(self.dir / "report.pdf")
 
     def save(self, fig, name: str):
-        path = self.dir / f"{name}.{self.fmt}"
+        path = self.plot_dir / f"{name}.{self.fmt}"
         fig.savefig(path, dpi=self.dpi, bbox_inches="tight")
         self.pdf.savefig(fig, bbox_inches="tight")
         plt.close(fig)
@@ -617,9 +619,14 @@ class _Slide:
         sigma = self.grid.sigma_for(len(x), self.area_um2)
         return self.grid.smooth(x, y, sigma) / self.grid.bin**2 * 1e4, sigma
 
-    def ratio(self, x, y, num, den=None) -> tuple[np.ndarray, np.ndarray, float]:
-        """Smoothed sum(num) / sum(den) (den = 1 per point: a local mean) and its mask."""
-        sigma = self.grid.sigma_for(len(x), self.area_um2)
+    def ratio(
+        self, x, y, num, den=None, sigma: float | None = None
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Smoothed sum(num) / sum(den) (den = 1 per point: a local mean) and its mask.
+
+        sigma defaults to the smoothing scale for len(x) points."""
+        if sigma is None:
+            sigma = self.grid.sigma_for(len(x), self.area_um2)
         n = self.grid.smooth(x, y, sigma, weights=num)
         d = self.grid.smooth(x, y, sigma, weights=None if den is None else den)
         mask = self.mask & (d > 0.05 * np.median(d[self.mask & (d > 0)]))
@@ -688,7 +695,7 @@ def plot_training_loss(history: pd.DataFrame, report: _Report):
     ax.set_title(f"Training loss ({len(history)} epochs)")
     ax.legend(frameon=False)
     _style(ax)
-    report.save(fig, "01_training_loss")
+    report.save(fig, "training_loss")
 
 
 def plot_tx_per_cell(obs: pd.DataFrame, default_counts: np.ndarray, uns: dict, report: _Report):
@@ -718,7 +725,7 @@ def plot_tx_per_cell(obs: pd.DataFrame, default_counts: np.ndarray, uns: dict, r
         )
     ax.set_xlabel("Transcripts per cell")
     ax.set_title("Transcripts per cell (empty cells not shown)")
-    report.save(fig, "02_tx_per_cell_density")
+    report.save(fig, "tx_per_cell_density")
 
 
 def plot_distance(distances: pd.DataFrame, report: _Report):
@@ -732,7 +739,7 @@ def plot_distance(distances: pd.DataFrame, report: _Report):
     _log_density_plot(ax, groups, styles)
     ax.set_xlabel("Distance from original position to final cluster position (µm)")
     ax.set_title(f"Transcript diffusion distance (sample of {len(distances):,} transcripts)")
-    report.save(fig, "03_tx_diffusion_distance_density")
+    report.save(fig, "tx_diffusion_distance_density")
 
 
 def plot_jaccard(cells: pd.DataFrame, report: _Report, n_cells: int, seed: int):
@@ -760,7 +767,7 @@ def plot_jaccard(cells: pd.DataFrame, report: _Report, n_cells: int, seed: int):
         fontsize=11,
     )
     _style(ax)
-    report.save(fig, "04_jaccard_density")
+    report.save(fig, "jaccard_density")
 
 
 def plot_genes_added_subtracted(genes: pd.DataFrame, report: _Report):
@@ -782,7 +789,7 @@ def plot_genes_added_subtracted(genes: pd.DataFrame, report: _Report):
         fontsize=11,
     )
     fig.tight_layout()
-    report.save(fig, "05_genes_added_subtracted")
+    report.save(fig, "genes_added_subtracted")
 
 
 def plot_genes_pct_in_cells(genes: pd.DataFrame, report: _Report, min_gene_tx: int):
@@ -812,7 +819,7 @@ def plot_genes_pct_in_cells(genes: pd.DataFrame, report: _Report, min_gene_tx: i
     ax.legend(frameon=False, fontsize=8, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.0))
     ax.margins(y=0.01)
     _style(ax)
-    report.save(fig, "06_genes_pct_in_cells")
+    report.save(fig, "genes_pct_in_cells")
 
 
 def plot_genes_pct_no_cell(genes: pd.DataFrame, report: _Report, min_gene_tx: int):
@@ -835,7 +842,7 @@ def plot_genes_pct_no_cell(genes: pd.DataFrame, report: _Report, min_gene_tx: in
         g.loc[pct.index, "n_tx"],
         percent_axis=True,
     )
-    report.save(fig, "07_genes_pct_no_cell")
+    report.save(fig, "genes_pct_no_cell")
 
 
 def plot_cell_scatter(
@@ -914,24 +921,60 @@ def plot_cell_scatter(
         ax.set_xlabel("x (µm)")
         ax.set_ylabel("y (µm)")
     fig.tight_layout()
-    report.save(fig, "08_spatial_cell_scatter")
+    report.save(fig, "spatial_cell_scatter")
 
 
-def plot_cell_density_map(slide: _Slide, obs: pd.DataFrame, category: str, name: str, report):
+def plot_cell_share_map(slide: _Slide, obs: pd.DataFrame, category: str, name: str, report):
+    """Local share of EBBF cells that are of one category.
+
+    Raw counts per area mostly follow how crowded the tissue is (see
+    plot_cell_density_maps); the share shows where a category is over-represented.
+    Smoothed at the category's own scale, as for its density map."""
     sel = obs["cell_category"] == category
     if not sel.any():
         logger.info("No %s cells; skipping %s", category, name)
         return
-    dens, sigma = slide.density(obs.loc[sel, "x_centroid"], obs.loc[sel, "y_centroid"])
+    o = obs[obs["cell_category"].isin(CELL_CATEGORIES)]
+    sigma = slide.grid.sigma_for(int(sel.sum()), slide.area_um2)
+    v, m, sigma = slide.ratio(
+        o["x_centroid"].to_numpy(float),
+        o["y_centroid"].to_numpy(float),
+        100.0 * (o["cell_category"] == category).to_numpy(float),
+        sigma=sigma,
+    )
     fig, ax = plt.subplots(figsize=slide.figsize())
     slide.plot(
         ax,
-        dens,
-        slide.mask,
-        f"{LABELS[category]} cells added ({int(sel.sum()):,}; σ = {sigma:.0f} µm)",
-        f"{LABELS[category]} cells per (100 µm)²",
+        v,
+        m,
+        f"{LABELS[category]} cells as a share of all EBBF cells "
+        f"({int(sel.sum()):,} of {len(o):,}; σ = {sigma:.0f} µm)",
+        f"% of EBBF cells that are {LABELS[category].lower()}",
         cmap="magma",
     )
+    report.save(fig, name)
+
+
+def plot_cell_density_maps(slide: _Slide, obs: pd.DataFrame, name: str, report):
+    """Raw cell density per (100 um)^2: all EBBF cells, then de novo and fragment cells."""
+    panels = [("all", "All EBBF", obs["cell_category"].isin(CELL_CATEGORIES))]
+    panels += [(c, LABELS[c], obs["cell_category"] == c) for c in [DENOVO, FRAGMENT]]
+    panels = [p for p in panels if p[2].any()]
+    if not panels:
+        logger.info("No cells; skipping %s", name)
+        return
+    fig, axes = plt.subplots(1, len(panels), figsize=slide.figsize(len(panels)))
+    for ax, (_, label, sel) in zip(np.atleast_1d(axes), panels):
+        dens, sigma = slide.density(obs.loc[sel, "x_centroid"], obs.loc[sel, "y_centroid"])
+        slide.plot(
+            ax,
+            dens,
+            slide.mask,
+            f"{label} cells ({int(sel.sum()):,}; σ = {sigma:.0f} µm)",
+            "Cells per (100 µm)²",
+            cmap="magma",
+        )
+    fig.tight_layout()
     report.save(fig, name)
 
 
@@ -957,7 +1000,7 @@ def plot_added_subtracted_map(slide: _Slide, obs: pd.DataFrame, cells: pd.DataFr
             vmax=vmax,
         )
     fig.tight_layout()
-    report.save(fig, "11_spatial_nuclear_added_subtracted")
+    report.save(fig, "spatial_nuclear_added_subtracted")
 
 
 def plot_tx_per_cell_map(slide: _Slide, obs: pd.DataFrame, report):
@@ -973,7 +1016,7 @@ def plot_tx_per_cell_map(slide: _Slide, obs: pd.DataFrame, report):
         "Mean transcripts per cell",
         cmap="viridis",
     )
-    report.save(fig, "12_spatial_tx_per_cell")
+    report.save(fig, "spatial_tx_per_cell")
 
 
 def plot_marker_dotplot(
@@ -1049,7 +1092,7 @@ def plot_marker_dotplot(
         loc="upper left",
         bbox_to_anchor=(1.12, 1.0),
     )
-    report.save(fig, "13_leiden_marker_dotplot")
+    report.save(fig, "leiden_marker_dotplot")
 
 
 def plot_contamination(contam: dict, clusters: list[str], report: _Report):
@@ -1095,7 +1138,7 @@ def plot_contamination(contam: dict, clusters: list[str], report: _Report):
         "Marker gene contamination: cells of cluster A containing marker transcripts of cluster B",
         fontsize=11,
     )
-    report.save(fig, "14_marker_contamination")
+    report.save(fig, "marker_contamination")
 
 
 def plot_contamination_maps(slide: _Slide, xy: pd.DataFrame, contam: dict, report: _Report):
@@ -1111,8 +1154,8 @@ def plot_contamination_maps(slide: _Slide, xy: pd.DataFrame, contam: dict, repor
         )
     vmax = max(np.nanpercentile(np.where(m, v, np.nan), 99.5) for v, m, _ in maps.values())
     for seg, name in [
-        ("default", "15_spatial_contamination_default"),
-        ("ebbf", "16_spatial_contamination_ebbf"),
+        ("default", "spatial_contamination_default"),
+        ("ebbf", "spatial_contamination_ebbf"),
     ]:
         v, m, sigma = maps[seg]
         fig, ax = plt.subplots(figsize=slide.figsize())
@@ -1264,8 +1307,9 @@ def reporting(
 
         slide = _Slide(obs["x_centroid"].to_numpy(float), obs["y_centroid"].to_numpy(float))
         plot_cell_scatter(slide, obs, report, seed=seed)
-        plot_cell_density_map(slide, obs, DENOVO, "09_spatial_denovo_density", report)
-        plot_cell_density_map(slide, obs, FRAGMENT, "10_spatial_fragment_density", report)
+        plot_cell_share_map(slide, obs, DENOVO, "spatial_denovo_share", report)
+        plot_cell_share_map(slide, obs, FRAGMENT, "spatial_fragment_share", report)
+        plot_cell_density_maps(slide, obs, "spatial_cell_density", report)
         plot_added_subtracted_map(slide, obs, cells, report)
         plot_tx_per_cell_map(slide, obs, report)
 

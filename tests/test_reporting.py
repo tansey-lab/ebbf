@@ -272,26 +272,27 @@ def test_reporting_end_to_end(tmp_path):
         leiden_resolution=0.5,
     )
     expected = [
-        "01_training_loss",
-        "02_tx_per_cell_density",
-        "03_tx_diffusion_distance_density",
-        "04_jaccard_density",
-        "05_genes_added_subtracted",
-        "06_genes_pct_in_cells",
-        "07_genes_pct_no_cell",
-        "08_spatial_cell_scatter",
-        "09_spatial_denovo_density",
-        "10_spatial_fragment_density",
-        "11_spatial_nuclear_added_subtracted",
-        "12_spatial_tx_per_cell",
-        "13_leiden_marker_dotplot",
-        "14_marker_contamination",
-        "15_spatial_contamination_default",
-        "16_spatial_contamination_ebbf",
+        "training_loss",
+        "tx_per_cell_density",
+        "tx_diffusion_distance_density",
+        "jaccard_density",
+        "genes_added_subtracted",
+        "genes_pct_in_cells",
+        "genes_pct_no_cell",
+        "spatial_cell_scatter",
+        "spatial_denovo_share",
+        "spatial_fragment_share",
+        "spatial_cell_density",
+        "spatial_nuclear_added_subtracted",
+        "spatial_tx_per_cell",
+        "leiden_marker_dotplot",
+        "marker_contamination",
+        "spatial_contamination_default",
+        "spatial_contamination_ebbf",
     ]
-    written = sorted(p.stem for p in out.glob("*.pdf") if p.name != "report.pdf")
-    assert written == expected
-    assert not list(out.glob("*.png"))
+    written = sorted(p.stem for p in (out / "plots").glob("*.pdf"))
+    assert written == sorted(expected)
+    assert not list((out / "plots").glob("*.png"))
     assert (out / "report.pdf").stat().st_size > 0
     # the temporary joined transcript table is cleaned up
     assert not any(p.name.startswith(".ebbf_report_") for p in out.iterdir())
@@ -302,9 +303,9 @@ def test_report_plot_format(tmp_path):
 
     for fmt in rp.PLOT_FORMATS:
         report = rp._Report(str(tmp_path), fmt=fmt)
-        report.save(plt.figure(), "01_test")
+        report.save(plt.figure(), "test")
         report.close()
-        assert (tmp_path / f"01_test.{fmt}").stat().st_size > 0
+        assert (tmp_path / "plots" / f"test.{fmt}").stat().st_size > 0
     with pytest.raises(ValueError):
         rp._Report(str(tmp_path), fmt="svg")
 

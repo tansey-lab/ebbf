@@ -9,7 +9,7 @@ process EBBF_REPORTING {
 
     output:
     // one file per plot: PDF by default, PNG with ext.args '--plot_format png'
-    tuple val(meta), path("[0-9][0-9]_*.{pdf,png}"), emit: plots
+    tuple val(meta), path("plots/*.{pdf,png}"), emit: plots
     tuple val(meta), path("report.pdf"), emit: report
     path "versions.yml"                , emit: versions
 
