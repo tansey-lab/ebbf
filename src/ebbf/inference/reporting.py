@@ -505,7 +505,8 @@ def _log_density_plot(ax, groups: dict, styles: dict):
     ax.set_xscale("log")
     ax.set_ylabel("Density (per log10 unit)")
     ax.set_ylim(bottom=0)
-    ax.legend(frameon=False, fontsize=9)
+    ## Legend outside the axes, top right, so it never covers the curves
+    ax.legend(frameon=False, fontsize=9, loc="upper left", bbox_to_anchor=(1.02, 1.0))
     _style(ax)
 
 
@@ -704,8 +705,6 @@ def plot_tx_per_cell(obs: pd.DataFrame, default_counts: np.ndarray, uns: dict, r
 
     fig, ax = plt.subplots(figsize=(7, 4.8))
     _log_density_plot(ax, groups, styles)
-    ## Legend outside the axes, top right, so it never covers the curves
-    ax.legend(frameon=False, fontsize=9, loc="upper left", bbox_to_anchor=(1.02, 1.0))
     threshold = uns.get("denovo_tx_threshold")
     if threshold is not None and float(threshold) > 0:
         ax.axvline(float(threshold), color="red", lw=1, ls=":")
@@ -729,7 +728,7 @@ def plot_distance(distances: pd.DataFrame, report: _Report):
     }
     groups = {c: v for c, v in groups.items() if len(v)}
     styles = {c: (LABELS[c], COLORS[c], "-") for c in groups}
-    fig, ax = plt.subplots(figsize=(8, 4.8))
+    fig, ax = plt.subplots(figsize=(7, 4.8))
     _log_density_plot(ax, groups, styles)
     ax.set_xlabel("Distance from original position to final cluster position (µm)")
     ax.set_title(f"Transcript diffusion distance (sample of {len(distances):,} transcripts)")
