@@ -48,8 +48,8 @@ def main():
     parser.add_argument(
         "--n_markers",
         type=int,
-        default=5,
-        help="Marker genes per cluster used for contamination (default: 5)",
+        default=3,
+        help="Marker genes per cluster shown in the dotplot (default: 3)",
     )
     parser.add_argument(
         "--min_gene_tx",

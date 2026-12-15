@@ -57,11 +57,8 @@ Written unless `--reporting false`. Each plot is its own PDF in `plots/`, and `r
 | `plots/spatial_nuclear_added_subtracted.pdf` | Smoothed maps of transcripts added to and subtracted from nuclear-anchored cells, per cell.                                                                                             |
 | `plots/spatial_tx_per_cell.pdf`              | Smoothed map of transcripts per cell over all EBB&Flow cells.                                                                                                                           |
 | `plots/leiden_marker_dotplot.pdf`            | Leiden clusters of a sample of nuclear-anchored cells under both segmentations, matched by the Hungarian algorithm, with their marker genes.                                            |
-| `plots/marker_contamination.pdf`             | Per cluster, the share of marker transcripts that belong to other clusters' markers, for both segmentations.                                                                            |
-| `plots/spatial_contamination_default.pdf`    | Smoothed map of marker contamination in the default segmentation.                                                                                                                       |
-| `plots/spatial_contamination_ebbf.pdf`       | Smoothed map of marker contamination in the EBB&Flow segmentation.                                                                                                                      |
 
-The marker dot plot, the marker contamination plot and the two contamination maps are clustered on 30,000 sampled nuclear-anchored cells. Marker genes are picked from the default segmentation's clusters, and each gene is a marker of one cluster only. The sample size, Leiden resolution and other settings are `ebbf-reporting` options, which can be passed as module arguments in a custom config.
+The marker dot plot is clustered on 30,000 sampled nuclear-anchored cells. Marker genes are picked from the default segmentation's clusters, and each gene is a marker of one cluster only. The sample size, Leiden resolution and other settings are `ebbf-reporting` options, which can be passed as module arguments in a custom config.
 
 ## Pipeline information: `pipeline_info/`
 

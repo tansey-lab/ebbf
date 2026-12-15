@@ -39,7 +39,6 @@ from scipy.stats import gaussian_kde
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.colors import PowerNorm
 
 logger = logging.getLogger(__name__)
 
@@ -428,34 +427,6 @@ def _group_sums(X, labels: np.ndarray, groups: list[str]) -> tuple[np.ndarray, n
 def _group_means(X, labels: np.ndarray, groups: list[str]) -> np.ndarray:
     sums, n = _group_sums(X, labels, groups)
     return sums / np.maximum(n, 1)[:, None]
-
-
-def marker_contamination(
-    counts: csr_matrix,
-    labels: np.ndarray,
-    markers: dict[str, list[int]],
-    clusters: list[str],
-):
-    """Marker transcripts of each cell, split by the cluster whose markers they are.
-
-    Returns (per-cell marker counts in its own cluster's markers, in other clusters'
-    markers) and the cluster x marker-set matrix: of all marker transcripts in cells
-    of cluster A, the share that are markers of cluster B (pooled over cells, so
-    rows sum to 1 and the off-diagonal is contamination). Cells outside ``clusters``
-    get NaN.
-    """
-    A = np.zeros((counts.shape[1], len(clusters)), dtype=np.float32)
-    for j, c in enumerate(clusters):
-        A[markers[c], j] = 1.0
-    S = np.asarray(counts @ A)  ## cells x marker sets
-    idx = {c: i for i, c in enumerate(clusters)}
-    own = np.array([idx.get(x, -1) for x in labels])
-    total = S.sum(axis=1)
-    own_n = np.where(own >= 0, S[np.arange(len(own)), np.maximum(own, 0)], np.nan)
-    foreign_n = np.where(own >= 0, total - own_n, np.nan)
-    sums, _ = _group_sums(S, labels, clusters)
-    matrix = sums / np.maximum(sums.sum(axis=1, keepdims=True), 1e-12)
-    return own_n, foreign_n, matrix
 
 
 ###############
@@ -1031,7 +1002,7 @@ def plot_marker_dotplot(
     n_unmatched,
     report,
 ):
-    gene_idx = [g for c in clusters for g in markers[c][:3]]
+    gene_idx = [g for c in clusters for g in markers[c]]
     if not gene_idx:
         logger.info("No marker genes found; skipping dotplot")
         return
@@ -1095,82 +1066,6 @@ def plot_marker_dotplot(
     report.save(fig, "leiden_marker_dotplot")
 
 
-def plot_contamination(contam: dict, clusters: list[str], report: _Report):
-    """contam[seg] = (own_n, foreign_n, labels, matrix)."""
-    fig = plt.figure(figsize=(6 + 0.5 * len(clusters) * 2, 0.35 * len(clusters) + 4.5))
-    gs = fig.add_gridspec(1, 3, width_ratios=[1.2, 1, 1])
-    ax = fig.add_subplot(gs[0])
-    width = 0.4
-    x = np.arange(len(clusters))
-    for k, seg in enumerate(["default", "ebbf"]):
-        own_n, foreign_n, lab, _ = contam[seg]
-        df = pd.DataFrame({"lab": lab, "own": own_n, "foreign": foreign_n}).dropna()
-        g = df.groupby("lab")[["own", "foreign"]].sum().reindex(clusters).fillna(0)
-        pct = 100 * g["foreign"] / (g["own"] + g["foreign"]).replace(0, np.nan)
-        overall = 100 * df["foreign"].sum() / max((df["own"] + df["foreign"]).sum(), 1e-12)
-        ax.bar(
-            x + (k - 0.5) * width,
-            pct.to_numpy(),
-            width,
-            color=COLORS[seg],
-            label=f"{LABELS[seg]} (overall {overall:.1f}%)",
-        )
-    ax.set_xticks(x)
-    ax.set_xticklabels(clusters, rotation=90, fontsize=8)
-    ax.set_ylabel("% of marker transcripts from other clusters")
-    ax.set_title("Marker contamination per cluster", fontsize=11)
-    ax.legend(frameon=False, fontsize=8)
-    _style(ax)
-
-    norm = PowerNorm(0.4, vmin=0, vmax=1)
-    for k, seg in enumerate(["default", "ebbf"]):
-        axm = fig.add_subplot(gs[k + 1])
-        im = axm.imshow(contam[seg][3], cmap="Blues", norm=norm)
-        axm.set_xticks(x)
-        axm.set_xticklabels(clusters, rotation=90, fontsize=7)
-        axm.set_yticks(x)
-        axm.set_yticklabels(clusters, fontsize=7)
-        axm.set_xlabel("Marker genes of cluster B")
-        axm.set_ylabel("Cells of cluster A")
-        axm.set_title(f"{LABELS[seg]}: share of marker tx", fontsize=11)
-    fig.colorbar(im, ax=fig.axes[1:], shrink=0.6, label="Share of the cells' marker transcripts")
-    fig.suptitle(
-        "Marker gene contamination: cells of cluster A containing marker transcripts of cluster B",
-        fontsize=11,
-    )
-    report.save(fig, "marker_contamination")
-
-
-def plot_contamination_maps(slide: _Slide, xy: pd.DataFrame, contam: dict, report: _Report):
-    maps = {}
-    for seg in ["default", "ebbf"]:
-        own_n, foreign_n, _, _ = contam[seg]
-        ok = np.isfinite(own_n)
-        maps[seg] = slide.ratio(
-            xy["x_centroid"].to_numpy()[ok],
-            xy["y_centroid"].to_numpy()[ok],
-            100 * foreign_n[ok],
-            own_n[ok] + foreign_n[ok],
-        )
-    vmax = max(np.nanpercentile(np.where(m, v, np.nan), 99.5) for v, m, _ in maps.values())
-    for seg, name in [
-        ("default", "spatial_contamination_default"),
-        ("ebbf", "spatial_contamination_ebbf"),
-    ]:
-        v, m, sigma = maps[seg]
-        fig, ax = plt.subplots(figsize=slide.figsize())
-        slide.plot(
-            ax,
-            v,
-            m,
-            f"Marker contamination, {LABELS[seg]} ({len(xy):,} sampled cells; σ = {sigma:.0f} µm)",
-            "% of marker transcripts from other clusters",
-            cmap="inferno",
-            vmax=vmax,
-        )
-        report.save(fig, name)
-
-
 ###############
 ### Driver ###
 ###############
@@ -1178,10 +1073,8 @@ def plot_contamination_maps(slide: _Slide, xy: pd.DataFrame, contam: dict, repor
 
 def run_cluster_comparison(
     tx_fname: str,
-    obs: pd.DataFrame,
     cells: pd.DataFrame,
     genes: list[str],
-    slide: _Slide,
     report: _Report,
     n_cells: int,
     resolution: float,
@@ -1190,7 +1083,7 @@ def run_cluster_comparison(
     seed: int,
 ):
     """Leiden on a subsample of nuclear-anchored cells under both segmentations,
-    Hungarian-matched; marker dotplot, contamination, contamination maps."""
+    Hungarian-matched, with a marker dotplot."""
     eligible = cells.index[(cells["n_ebbf"] >= min_cell_tx) & (cells["n_default"] >= min_cell_tx)]
     if len(eligible) < 100:
         logger.warning(
@@ -1222,17 +1115,6 @@ def run_cluster_comparison(
         X_d, X_e, lab_d, lab_e, clusters, markers, genes, agreement, n_unmatched, report
     )
 
-    clusters_with_markers = [c for c in clusters if markers[c]]
-    if len(clusters_with_markers) < 2:
-        logger.warning("Fewer than 2 clusters with marker genes; skipping contamination plots")
-        return
-    contam = {}
-    for seg, counts, lab in [("default", counts_d, lab_d), ("ebbf", counts_e, lab_e)]:
-        own_n, foreign_n, matrix = marker_contamination(counts, lab, markers, clusters_with_markers)
-        contam[seg] = (own_n, foreign_n, lab, matrix)
-    plot_contamination(contam, clusters_with_markers, report)
-    plot_contamination_maps(slide, obs.loc[sample, ["x_centroid", "y_centroid"]], contam, report)
-
 
 def reporting(
     anndata_fname: str,
@@ -1243,7 +1125,7 @@ def reporting(
     n_jaccard_cells: int = 20_000,
     n_cluster_cells: int = 30_000,
     leiden_resolution: float = 1.0,
-    n_markers: int = 5,
+    n_markers: int = 3,
     min_gene_tx: int = 100,
     min_cell_tx: int = 10,
     max_distance_tx: int = 2_000_000,
@@ -1263,7 +1145,7 @@ def reporting(
         n_jaccard_cells: nuclear-anchored cells sampled for the Jaccard density
         n_cluster_cells: nuclear-anchored cells sampled for Leiden clustering
         leiden_resolution: Leiden resolution, used for both segmentations
-        n_markers: marker genes per cluster used for contamination (3 are plotted)
+        n_markers: marker genes per cluster shown in the dotplot
         min_gene_tx: genes with fewer transcripts are left out of the per-gene % plots
         min_cell_tx: cells clustered need this many transcripts in both segmentations
         max_distance_tx: transcripts sampled for the diffusion-distance density
@@ -1315,10 +1197,8 @@ def reporting(
 
         run_cluster_comparison(
             tx_fname,
-            obs,
             cells,
             list(genes.index),
-            slide,
             report,
             n_cells=n_cluster_cells,
             resolution=leiden_resolution,

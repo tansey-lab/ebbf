@@ -90,7 +90,7 @@ def make_dataset(
 
         return f
 
-    # Leakage between neighbours increases with x, so contamination varies over the slide.
+    # Leakage between neighbours increases with x, so added/subtracted varies over the slide.
     for i in range(n_nuclei):
         if i % 40 == 0:  # a few empty nuclei
             continue
@@ -286,9 +286,6 @@ def test_reporting_end_to_end(tmp_path):
         "spatial_nuclear_added_subtracted",
         "spatial_tx_per_cell",
         "leiden_marker_dotplot",
-        "marker_contamination",
-        "spatial_contamination_default",
-        "spatial_contamination_ebbf",
     ]
     written = sorted(p.stem for p in (out / "plots").glob("*.pdf"))
     assert written == sorted(expected)
@@ -308,14 +305,3 @@ def test_report_plot_format(tmp_path):
         assert (tmp_path / "plots" / f"test.{fmt}").stat().st_size > 0
     with pytest.raises(ValueError):
         rp._Report(str(tmp_path), fmt="svg")
-
-
-def test_marker_contamination():
-    # 2 clusters; markers: gene 0 -> A, gene 1 -> B; gene 2 is not a marker.
-    counts = csr_matrix(np.array([[8, 2, 5], [0, 4, 1], [3, 3, 0]], dtype=np.float32))
-    labels = np.array(["A", "B", "X"])
-    own, foreign, matrix = rp.marker_contamination(counts, labels, {"A": [0], "B": [1]}, ["A", "B"])
-    np.testing.assert_allclose(own[:2], [8, 4])
-    np.testing.assert_allclose(foreign[:2], [2, 0])
-    assert np.isnan(own[2]) and np.isnan(foreign[2])
-    np.testing.assert_allclose(matrix, [[0.8, 0.2], [0.0, 1.0]])
