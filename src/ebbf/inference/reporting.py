@@ -848,21 +848,24 @@ def plot_genes_nuclear_vs_denovo(
     ax.scatter(x, y, s=4, color="#9e9e9e", alpha=0.5, linewidths=0, rasterized=True)
     hi = max(float(x.max()), float(y.max()), 1e-6) * 1.05
     ax.plot([0, hi], [0, hi], ls="--", lw=0.8, color="#555555", label="y = x")
-    for idx, color, offset, ha, va in [
-        (upper_left, COLORS[DENOVO], (-6, 6), "right", "bottom"),
-        (lower_right, COLORS[NUCLEAR], (6, -6), "left", "top"),
+    ## Labelled genes often sit on top of each other, so their labels are stacked in a
+    ## column beside them (upper left: above-left; lower right: right), with leader lines.
+    for idx, color, dx, dy0, ha in [
+        (upper_left, COLORS[DENOVO], -40, 30, "right"),
+        (lower_right, COLORS[NUCLEAR], 30, 40, "left"),
     ]:
         ax.scatter(x[idx], y[idx], s=18, color=color, zorder=3)
-        for gene in idx:
+        for i, gene in enumerate(sorted(idx, key=lambda k: -y[k])):
             ax.annotate(
                 gene,
                 (x[gene], y[gene]),
-                xytext=offset,
+                xytext=(dx, dy0 - 13 * i),
                 textcoords="offset points",
                 ha=ha,
-                va=va,
+                va="center",
                 fontsize=8,
                 color=color,
+                arrowprops={"arrowstyle": "-", "color": color, "lw": 0.6},
             )
     ax.set_xlim(0, hi)
     ax.set_ylim(0, hi)
