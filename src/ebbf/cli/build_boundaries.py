@@ -2,7 +2,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from ebbf.inference.visualization import build_ebbf_boundaries_to_parquet
+from ebbf.inference.boundaries import build_ebbf_boundaries_to_parquet
 
 
 def main():

@@ -6,7 +6,7 @@ import polars as pl
 import pytest
 import shapely
 
-import ebbf.inference.visualization as vis
+import ebbf.inference.boundaries as boundaries
 
 
 def _write_inputs(tmp_path, seed=0, frac_missing=0.0, with_initial=False):
@@ -62,7 +62,7 @@ def _write_inputs(tmp_path, seed=0, frac_missing=0.0, with_initial=False):
 
 def _build(tmp_path, ef_path, orig_path, name="out.parquet", **kw):
     out = tmp_path / "out" / name
-    n = vis.build_ebbf_boundaries_to_parquet(str(ef_path), str(orig_path), out, **kw)
+    n = boundaries.build_ebbf_boundaries_to_parquet(str(ef_path), str(orig_path), out, **kw)
     got = gpd.read_parquet(out)
     assert n == len(got)
     assert not list((tmp_path / "out").glob("ebbf_boundaries_parts_*"))
@@ -108,7 +108,7 @@ def test_build_boundaries_independent_of_buckets_and_workers(
 ):
     ef_path, orig_path, _ = _write_inputs(tmp_path)
     ref = _build(tmp_path, ef_path, orig_path, "ref.parquet", n_workers=1)
-    monkeypatch.setattr(vis, "BOUNDARY_ROWS_PER_BUCKET", rows_per_bucket)
+    monkeypatch.setattr(boundaries, "BOUNDARY_ROWS_PER_BUCKET", rows_per_bucket)
     got = _build(tmp_path, ef_path, orig_path, n_workers=n_workers, chunk_size=chunk_size)
     assert got.index.equals(ref.index)
     assert (got["boundary_method"] == ref["boundary_method"]).all()
@@ -130,18 +130,9 @@ def test_build_boundaries_initial_positions_match_join(tmp_path, frac_missing):
     assert shapely.equals_exact(got.geometry.values, joined.geometry.values, tolerance=1e-9).all()
 
 
-def test_build_ebbf_boundaries_in_memory_matches_parquet(tmp_path):
-    ef_path, orig_path, _ = _write_inputs(tmp_path)
-    ref = _build(tmp_path, ef_path, orig_path)
-    got = vis.build_ebbf_boundaries(str(ef_path), str(orig_path))
-    got = got.set_index("ef_cluster_id").sort_index()
-    assert got.index.equals(ref.index)
-    assert shapely.equals_exact(got.geometry.values, ref.geometry.values, tolerance=1e-9).all()
-
-
 def test_raster_density_region_degenerate_inputs():
-    assert vis.raster_density_region(np.zeros((2, 2))) is None
-    assert vis.raster_density_region(np.zeros((5, 3))) is None
+    assert boundaries.raster_density_region(np.zeros((2, 2))) is None
+    assert boundaries.raster_density_region(np.zeros((5, 3))) is None
     # All points on one spot: still a small valid polygon around it.
-    poly = vis.raster_density_region(np.full((20, 2), 7.0))
+    poly = boundaries.raster_density_region(np.full((20, 2), 7.0))
     assert poly is not None and poly.is_valid and poly.contains(shapely.Point(7, 7))

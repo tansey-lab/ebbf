@@ -7,7 +7,7 @@ This pipeline runs [EBB&Flow](../README.md) transcript-to-cell assignment on eve
 3. **Infer** (`ebbf-infer`). Carries every transcript along the learned flow, split over `--n_infer_workers` parallel GPU tasks.
 4. **Post-process** (`ebbf-postprocess prepare`, `map` and `merge`). Drops noise, clusters final positions, maps clusters onto nuclei and writes the transcript table and the cell-by-gene matrix. The mapping is split over `--n_postprocess_workers` tasks.
 5. **Boundaries** (`ebbf-build-boundaries`). Draws a polygon around each cluster of transcripts.
-6. **Reporting** (`ebbf-reporting`). Writes HTML reports and boundary PDFs comparing EBB&Flow with the platform segmentation. Turn off with `--reporting false`.
+6. **Reporting** (`ebbf-reporting`). Writes static plots (one PDF per plot plus a combined `report.pdf`) comparing EBB&Flow with the platform segmentation. Turn off with `--reporting false`.
 
 ## Quick start
 

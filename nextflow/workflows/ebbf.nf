@@ -301,16 +301,21 @@ workflow EBBF {
     ch_versions = ch_versions.mix(EBBF_BOUNDARIES.out.versions.first())
 
     //
-    // STEP 5b: Reporting - HTML/PDF analysis & plots from h5ad + EBBF boundaries
-    //   (default Xenium boundaries are loaded inside reporting from the zarr dir
-    //   for comparison plots; we don't bake them into the boundaries parquet)
+    // STEP 5b: Reporting - static PNG plots (+ report.pdf) comparing EBBF with the
+    //   default segmentation, from the h5ad, the EBBF transcript table and the
+    //   platform transcripts in the zarr dir. The model checkpoint supplies the
+    //   training-loss curves; samples that reuse inference shards have no
+    //   checkpoint here and get [] instead.
     // Can be disabled with --reporting false to save compute time
     //
     if (params.reporting) {
+        ch_report_checkpoint = ch_weights
+            .mix(ch_existing_shards.map { meta, _parts, _dataset -> [ meta, [] ] })
+
         ch_reporting_input = EBBF_POSTPROCESS_MERGE.out.anndata
-            .join(EBBF_BOUNDARIES.out.boundaries)
+            .join(EBBF_POSTPROCESS_MERGE.out.results)
             .join(ch_sample_zarr)
-            .join(ch_dataset)
+            .join(ch_report_checkpoint)
 
         EBBF_REPORTING(ch_reporting_input)
         ch_versions = ch_versions.mix(EBBF_REPORTING.out.versions.first())
@@ -347,7 +352,7 @@ workflow EBBF {
 
     emit:
     postprocess_results = EBBF_POSTPROCESS_MERGE.out.results
-    reports             = params.reporting ? EBBF_REPORTING.out.reports : channel.empty()
+    reports             = params.reporting ? EBBF_REPORTING.out.report : channel.empty()
     versions            = ch_versions
 
 }

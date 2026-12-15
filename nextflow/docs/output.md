@@ -33,19 +33,32 @@ Pass this folder as `preprocess_dir` to skip preprocessing in a later run.
 
 - `model_output/chkpoint.pt`. The trained weights. Pass it as `model_weights` to reuse the model.
 - `model_output/config.yaml`. The full configuration the model was trained with.
+- `model_output/loss_history.csv`. Mean total, velocity and noise loss for each epoch. The same history is stored in `chkpoint.pt`, so it survives resumed training.
 
 `checkpoints/<sample>/` holds the latest checkpoint while training runs, so a retried training task can continue from it.
 
 ## Reporting: `<sample>/reporting/`
 
-Written unless `--reporting false`.
+Written unless `--reporting false`. Each plot is its own PDF in `plots/`, and `report.pdf` holds them all, in the order of the table below. For PNGs instead, pass `--plot_format png` to `ebbf-reporting` as a module argument. "Default" means the platform's own segmentation. EBB&Flow nuclear-anchored cells and default cells share the nucleus' `cell_id`, so a transcript is _added_ to a nuclear-anchored cell when EBB&Flow puts it there and the default segmentation did not, and _subtracted_ in the reverse case.
 
-- `distribution_report.html`. Transcript-count distributions for EBB&Flow and the platform segmentation.
-- `diff_analysis.html` and `adata_diff.h5ad`. Clustering of the per-cell changes in transcript counts.
-- `choropleth_clusters.html`. Map of those clusters on the cell boundaries.
-- `morphology_report.html`. Shape metrics such as area, solidity and circularity for EBB&Flow and platform cell boundaries. Skipped when the input has no cell boundaries.
-- `ellipse_clusters.html`. Interactive view of nuclear ellipses and clusters.
-- `denovo_cells_choropleth.pdf` and PDF patches of the tissue comparing EBB&Flow and platform boundaries, `--viz_patch_size` microns wide.
+| File                                         | Plot                                                                                                                                                                                    |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plots/training_loss.pdf`                    | Training loss per epoch. Skipped when the sample reused inference results or its checkpoint predates loss recording.                                                                    |
+| `plots/tx_per_cell_density.pdf`              | Transcripts per cell for nuclear-anchored, de novo and fragment cells, with the default segmentation for reference.                                                                     |
+| `plots/tx_diffusion_distance_density.pdf`    | Distance each transcript flowed to its final cluster position, by cell category (a sample of transcripts).                                                                              |
+| `plots/jaccard_density.pdf`                  | Jaccard index between the transcripts of each nuclear-anchored cell and its default cell (a sample of cells).                                                                           |
+| `plots/genes_added_subtracted.pdf`           | Top 50 genes added to and subtracted from nuclear-anchored cells.                                                                                                                       |
+| `plots/genes_pct_in_cells.pdf`               | Top 50 genes by percent of their transcripts in any cell, split by cell category.                                                                                                       |
+| `plots/genes_pct_no_cell.pdf`                | Top 50 genes by percent of their transcripts in no cell.                                                                                                                                |
+| `plots/spatial_cell_scatter.pdf`             | Cell centroids in slide space: all categories overlaid, then nuclear-anchored, de novo and fragment cells each on their own. Categories with more than 1,000,000 cells are downsampled. |
+| `plots/spatial_denovo_share.pdf`             | Smoothed map of de novo cells as a percent of all EBB&Flow cells, i.e. where they are over-represented once tissue density is divided out.                                              |
+| `plots/spatial_fragment_share.pdf`           | Smoothed map of fragments as a percent of all EBB&Flow cells.                                                                                                                           |
+| `plots/spatial_cell_density.pdf`             | Raw cell density per (100 µm)² for all EBB&Flow cells, de novo cells and fragments; these mostly follow how crowded the tissue is.                                                      |
+| `plots/spatial_nuclear_added_subtracted.pdf` | Smoothed maps of transcripts added to and subtracted from nuclear-anchored cells, per cell.                                                                                             |
+| `plots/spatial_tx_per_cell.pdf`              | Smoothed map of transcripts per cell over all EBB&Flow cells.                                                                                                                           |
+| `plots/leiden_marker_dotplot.pdf`            | Leiden clusters of a sample of nuclear-anchored cells under both segmentations, matched by the Hungarian algorithm, with their marker genes.                                            |
+
+The marker dot plot is clustered on 30,000 sampled nuclear-anchored cells. Marker genes are picked from the default segmentation's clusters, and each gene is a marker of one cluster only. The sample size, Leiden resolution and other settings are `ebbf-reporting` options, which can be passed as module arguments in a custom config.
 
 ## Pipeline information: `pipeline_info/`
 
