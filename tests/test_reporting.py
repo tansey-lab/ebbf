@@ -26,16 +26,17 @@ def _write_xenium_dir(root, tx_ids, default_cells):
     )
 
 
-def _write_ebbf(root, tx_ids, genes, ebbf_cells, distances, obs, uns=None):
+def _write_ebbf(root, tx_ids, genes, ebbf_cells, distances, obs, uns=None, overlaps=None):
     root.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame(
-        {
-            "transcript_id": np.asarray(tx_ids, dtype=np.uint64),
-            "feature_name": genes,
-            "distance": np.asarray(distances, dtype=np.float32),
-            "ef_cell_id": [c if c is not None else "UNASSIGNED" for c in ebbf_cells],
-        }
-    ).write_parquet(root / "ebbf.parquet")
+    cols = {
+        "transcript_id": np.asarray(tx_ids, dtype=np.uint64),
+        "feature_name": genes,
+        "distance": np.asarray(distances, dtype=np.float32),
+        "ef_cell_id": [c if c is not None else "UNASSIGNED" for c in ebbf_cells],
+    }
+    if overlaps is not None:
+        cols["overlaps_nucleus"] = np.asarray(overlaps, dtype=np.uint8)
+    pl.DataFrame(cols).write_parquet(root / "ebbf.parquet")
     ad = anndata.AnnData(X=csr_matrix((len(obs), 1), dtype=np.float32), obs=obs)
     ad.uns.update(uns or {})
     ad.write_h5ad(root / "ebbf.h5ad")
@@ -147,9 +148,19 @@ def make_dataset(
         },
         index=pd.Index(all_ids, name="cell_id"),
     )
+    nuclear_ids = set(ids)
+    in_nucleus = np.array([c in nuclear_ids for c in tx_ebbf])
+    overlaps = rng.random(len(tx_ebbf)) < np.where(in_nucleus, 0.6, 0.05)
     _write_xenium_dir(root / "xenium", tx_ids, tx_default)
     h5ad, parquet = _write_ebbf(
-        root / "ebbf", tx_ids, tx_gene, tx_ebbf, tx_dist, obs, {"denovo_tx_threshold": 30.0}
+        root / "ebbf",
+        tx_ids,
+        tx_gene,
+        tx_ebbf,
+        tx_dist,
+        obs,
+        {"denovo_tx_threshold": 30.0},
+        overlaps=overlaps,
     )
     return h5ad, parquet, root / "xenium"
 
@@ -174,6 +185,7 @@ def test_assignment_bookkeeping(tmp_path):
         ["c1", "c1", None, "denovo_1", "c2"],
         [1.0] * 5,
         obs,
+        overlaps=[1, 0, 1, 0, 1],
     )
     _write_xenium_dir(tmp_path / "xenium", tx_ids, ["c1", None, "c1", "c2", "c2"])
 
@@ -192,6 +204,7 @@ def test_assignment_bookkeeping(tmp_path):
     assert cells.loc["c2", "jaccard"] == pytest.approx(1 / 2)
 
     genes = rp.gene_stats(tx_fname)
+    assert genes["n_overlaps_nucleus"].tolist() == [1, 1, 1]
     assert genes.loc["A", ["n_added", "n_subtracted", "n_nucleus_anchored"]].tolist() == [1, 0, 2]
     assert genes.loc["B", ["n_added", "n_subtracted", "n_unassigned", "n_denovo"]].tolist() == [
         0,
@@ -279,6 +292,7 @@ def test_reporting_end_to_end(tmp_path):
         "genes_added_subtracted",
         "genes_pct_in_cells",
         "genes_pct_no_cell",
+        "genes_nuclear_vs_denovo",
         "spatial_cell_scatter",
         "spatial_denovo_share",
         "spatial_fragment_share",
@@ -293,6 +307,14 @@ def test_reporting_end_to_end(tmp_path):
     assert (out / "report.pdf").stat().st_size > 0
     # the temporary joined transcript table is cleaned up
     assert not any(p.name.startswith(".ebbf_report_") for p in out.iterdir())
+
+
+def test_nuclear_vs_denovo_skipped_without_overlaps(tmp_path):
+    genes = pd.DataFrame({"n_tx": [200], "n_denovo": [50]}, index=["A"])
+    report = rp._Report(str(tmp_path))
+    rp.plot_genes_nuclear_vs_denovo(genes, report, min_gene_tx=10)
+    report.close()
+    assert not list((tmp_path / "plots").iterdir())
 
 
 def test_report_plot_format(tmp_path):

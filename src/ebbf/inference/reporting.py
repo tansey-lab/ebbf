@@ -174,9 +174,13 @@ def build_transcript_table(
     Columns: transcript_id, feature_name, distance (flowed distance, um), ebbf_cell
     and default_cell (null = in no cell), category (EBBF cell category, or
     ``unassigned``), default_is_nucleus (the default cell is a nucleus, i.e. has a
-    nuclear-anchored EBBF counterpart) and same_cell (both put it in the same cell).
+    nuclear-anchored EBBF counterpart), same_cell (both put it in the same cell) and,
+    when the EBBF table has it, overlaps_nucleus.
     """
     names = pl.scan_parquet(ebbf_tx_fname).collect_schema().names()
+    ## overlaps_nucleus (the transcript's original position is in a nucleus) is written
+    ## by ebbf-postprocess; tables without it just skip the nuclear-fraction plot.
+    extra = [pl.col("overlaps_nucleus").cast(pl.Boolean)] if "overlaps_nucleus" in names else []
     if "ef_cell_id" not in names:
         raise ValueError(
             f"{ebbf_tx_fname} has no ef_cell_id column; it was written by an older "
@@ -200,6 +204,7 @@ def build_transcript_table(
             pl.col("feature_name").cast(pl.Utf8),
             pl.col("distance").cast(pl.Float32),
             pl.when(ebbf_cell == "UNASSIGNED").then(None).otherwise(ebbf_cell).alias("ebbf_cell"),
+            *extra,
         )
         .join(cell_category, on="ebbf_cell", how="left")
         .join(_default_assignments(xenium_dir), on="transcript_id", how="left")
@@ -227,15 +232,20 @@ def _subtracted() -> pl.Expr:
 
 
 def gene_stats(tx_fname: str) -> pd.DataFrame:
-    """Per gene: n_tx, n_<category> (incl. unassigned), n_added, n_subtracted."""
+    """Per gene: n_tx, n_<category> (incl. unassigned), n_added, n_subtracted and,
+    when the table has overlaps_nucleus, n_overlaps_nucleus."""
+    lf = pl.scan_parquet(tx_fname)
+    extra = []
+    if "overlaps_nucleus" in lf.collect_schema().names():
+        extra = [pl.col("overlaps_nucleus").sum().alias("n_overlaps_nucleus")]
     df = (
-        pl.scan_parquet(tx_fname)
-        .group_by("feature_name")
+        lf.group_by("feature_name")
         .agg(
             pl.len().alias("n_tx"),
             *[(pl.col("category") == c).sum().alias(f"n_{c}") for c in [*CELL_CATEGORIES, NO_CELL]],
             _added().sum().alias("n_added"),
             _subtracted().sum().alias("n_subtracted"),
+            *extra,
         )
         .collect(engine="streaming")
         .to_pandas()
@@ -816,6 +826,60 @@ def plot_genes_pct_no_cell(genes: pd.DataFrame, report: _Report, min_gene_tx: in
     report.save(fig, "genes_pct_no_cell")
 
 
+def plot_genes_nuclear_vs_denovo(
+    genes: pd.DataFrame, report: _Report, min_gene_tx: int, n_label: int = 3
+):
+    """Per gene: fraction of its transcripts that overlap a nucleus (x) against the
+    fraction that end up in a de novo cell (y). Labels the n_label genes furthest
+    above the diagonal (upper left) and furthest below it (lower right)."""
+    if "n_overlaps_nucleus" not in genes:
+        logger.info("Transcript table has no overlaps_nucleus; skipping genes_nuclear_vs_denovo")
+        return
+    g = genes[genes["n_tx"] >= min_gene_tx]
+    if g.empty:
+        return
+    x = g["n_overlaps_nucleus"] / g["n_tx"]
+    y = g[f"n_{DENOVO}"] / g["n_tx"]
+    d = y - x
+    upper_left = d.nlargest(n_label).index
+    lower_right = d.nsmallest(n_label).index.difference(upper_left)
+
+    fig, ax = plt.subplots(figsize=(6.5, 6))
+    ax.scatter(x, y, s=4, color="#9e9e9e", alpha=0.5, linewidths=0, rasterized=True)
+    hi = max(float(x.max()), float(y.max()), 1e-6) * 1.05
+    ax.plot([0, hi], [0, hi], ls="--", lw=0.8, color="#555555", label="y = x")
+    for idx, color, offset, ha, va in [
+        (upper_left, COLORS[DENOVO], (-6, 6), "right", "bottom"),
+        (lower_right, COLORS[NUCLEAR], (6, -6), "left", "top"),
+    ]:
+        ax.scatter(x[idx], y[idx], s=18, color=color, zorder=3)
+        for gene in idx:
+            ax.annotate(
+                gene,
+                (x[gene], y[gene]),
+                xytext=offset,
+                textcoords="offset points",
+                ha=ha,
+                va=va,
+                fontsize=8,
+                color=color,
+            )
+    ax.set_xlim(0, hi)
+    ax.set_ylim(0, hi)
+    ax.set_aspect("equal")
+    ax.set_xlabel("Fraction of the gene's transcripts overlapping a nucleus")
+    ax.set_ylabel("Fraction of the gene's transcripts in a de novo cell")
+    ax.set_title(
+        f"Nuclear overlap vs de novo assignment per gene\n"
+        f"({len(g):,} genes with ≥{min_gene_tx} transcripts; labelled: {n_label} furthest "
+        "above and below y = x)",
+        fontsize=10,
+    )
+    ax.legend(frameon=False, fontsize=8, loc="upper right")
+    _style(ax)
+    report.save(fig, "genes_nuclear_vs_denovo")
+
+
 def plot_cell_scatter(
     slide: _Slide, obs: pd.DataFrame, report: _Report, max_points: int = 1_000_000, seed=0
 ):
@@ -1186,6 +1250,7 @@ def reporting(
         plot_genes_added_subtracted(genes, report)
         plot_genes_pct_in_cells(genes, report, min_gene_tx)
         plot_genes_pct_no_cell(genes, report, min_gene_tx)
+        plot_genes_nuclear_vs_denovo(genes, report, min_gene_tx)
 
         slide = _Slide(obs["x_centroid"].to_numpy(float), obs["y_centroid"].to_numpy(float))
         plot_cell_scatter(slide, obs, report, seed=seed)
