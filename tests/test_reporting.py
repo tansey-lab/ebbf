@@ -292,6 +292,8 @@ def test_reporting_end_to_end(tmp_path):
         "genes_added_subtracted",
         "genes_pct_in_cells",
         "genes_pct_no_cell",
+        "genes_pct_denovo",
+        "genes_pct_fragment",
         "genes_nuclear_vs_denovo",
         "spatial_cell_scatter",
         "spatial_denovo_share",

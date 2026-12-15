@@ -803,27 +803,31 @@ def plot_genes_pct_in_cells(genes: pd.DataFrame, report: _Report, min_gene_tx: i
     report.save(fig, "genes_pct_in_cells")
 
 
-def plot_genes_pct_no_cell(genes: pd.DataFrame, report: _Report, min_gene_tx: int):
+def plot_genes_pct_category(genes: pd.DataFrame, category: str, report: _Report, min_gene_tx: int):
+    """Top genes by percent of their transcripts in one category (a cell category, or
+    NO_CELL for transcripts in no cell)."""
     g = genes[genes["n_tx"] >= min_gene_tx]
-    pct = (100 * g[f"n_{NO_CELL}"] / g["n_tx"]).nlargest(TOP_N_GENES)
+    pct = (100 * g[f"n_{category}"] / g["n_tx"]).nlargest(TOP_N_GENES)
+    where = "no cell" if category == NO_CELL else f"a {LABELS[category].lower()} cell"
     fig, ax = plt.subplots(figsize=(8, 0.17 * len(pct) + 1.6))
     _barh(
         ax,
         pct.index,
         pct.to_numpy(),
-        COLORS[NO_CELL],
-        "% of the gene's transcripts in no cell",
-        f"Top {len(pct)} genes by % of transcripts in no cell\n"
-        f"(genes with ≥{min_gene_tx} transcripts; labels: in no cell / total)",
+        COLORS[category],
+        f"% of the gene's transcripts in {where}",
+        f"Top {len(pct)} genes by % of transcripts in {where}\n"
+        f"(genes with ≥{min_gene_tx} transcripts; labels: in {where} / total)",
     )
     _bar_count_labels(
         ax,
         pct.to_numpy(),
-        g.loc[pct.index, f"n_{NO_CELL}"],
+        g.loc[pct.index, f"n_{category}"],
         g.loc[pct.index, "n_tx"],
         percent_axis=True,
     )
-    report.save(fig, "genes_pct_no_cell")
+    name = "no_cell" if category == NO_CELL else category
+    report.save(fig, f"genes_pct_{name}")
 
 
 def plot_genes_nuclear_vs_denovo(
@@ -1252,7 +1256,8 @@ def reporting(
         plot_jaccard(cells, report, n_jaccard_cells, seed)
         plot_genes_added_subtracted(genes, report)
         plot_genes_pct_in_cells(genes, report, min_gene_tx)
-        plot_genes_pct_no_cell(genes, report, min_gene_tx)
+        for category in [NO_CELL, DENOVO, FRAGMENT]:
+            plot_genes_pct_category(genes, category, report, min_gene_tx)
         plot_genes_nuclear_vs_denovo(genes, report, min_gene_tx)
 
         slide = _Slide(obs["x_centroid"].to_numpy(float), obs["y_centroid"].to_numpy(float))
