@@ -521,6 +521,30 @@ def _barh(ax, labels, values, color, xlabel, title):
     _style(ax)
 
 
+def _bar_count_labels(ax, ends, counts, totals, percent_axis: bool):
+    """Write "count / total" to the right of each horizontal bar (bars at y = 0..n-1),
+    widening the x axis to fit. A percent axis keeps its 0-100 ticks."""
+    ends = np.asarray(ends, dtype=float)
+    if not len(ends):
+        return
+    right = ends.max() * 1.4
+    if percent_axis:
+        right = max(100.0, right)
+        ax.set_xticks(np.arange(0, 101, 20))
+    ax.set_xlim(0, right)
+    pad = 0.01 * right
+    for y, (end, n, total) in enumerate(zip(ends, counts, totals)):
+        ax.text(
+            end + pad,
+            y,
+            f"{int(n):,} / {int(total):,}",
+            va="center",
+            ha="left",
+            fontsize=6,
+            color="#444444",
+        )
+
+
 class _Grid:
     """Square-binned raster over the slide for smoothed spatial maps (y down)."""
 
@@ -678,8 +702,10 @@ def plot_tx_per_cell(obs: pd.DataFrame, default_counts: np.ndarray, uns: dict, r
     groups["default"] = np.asarray(default_counts, dtype=float)
     styles["default"] = (LABELS["default"], COLORS["default"], "--")
 
-    fig, ax = plt.subplots(figsize=(8, 4.8))
+    fig, ax = plt.subplots(figsize=(7, 4.8))
     _log_density_plot(ax, groups, styles)
+    ## Legend outside the axes, top right, so it never covers the curves
+    ax.legend(frameon=False, fontsize=9, loc="upper left", bbox_to_anchor=(1.02, 1.0))
     threshold = uns.get("denovo_tx_threshold")
     if threshold is not None and float(threshold) > 0:
         ax.axvline(float(threshold), color="red", lw=1, ls=":")
@@ -741,27 +767,19 @@ def plot_jaccard(cells: pd.DataFrame, report: _Report, n_cells: int, seed: int):
 def plot_genes_added_subtracted(genes: pd.DataFrame, report: _Report):
     top_add = genes["n_added"].nlargest(TOP_N_GENES)
     top_sub = genes["n_subtracted"].nlargest(TOP_N_GENES)
-    fig, axes = plt.subplots(1, 2, figsize=(11, 0.17 * TOP_N_GENES + 1.6))
-    _barh(
-        axes[0],
-        top_add.index,
-        top_add.to_numpy(),
-        COLORS["ebbf"],
-        "Transcripts",
-        "Most often added to nuclear-anchored cells",
-    )
-    _barh(
-        axes[1],
-        top_sub.index,
-        top_sub.to_numpy(),
-        COLORS["default"],
-        "Transcripts",
-        "Most often subtracted from nuclear-anchored cells",
-    )
+    fig, axes = plt.subplots(1, 2, figsize=(13, 0.17 * TOP_N_GENES + 1.6))
+    for ax, top, color, title in [
+        (axes[0], top_add, COLORS["ebbf"], "Most often added to nuclear-anchored cells"),
+        (axes[1], top_sub, COLORS["default"], "Most often subtracted from nuclear-anchored cells"),
+    ]:
+        _barh(ax, top.index, top.to_numpy(), color, "Transcripts", title)
+        _bar_count_labels(
+            ax, top.to_numpy(), top.to_numpy(), genes.loc[top.index, "n_tx"], percent_axis=False
+        )
     fig.suptitle(
         f"Top {TOP_N_GENES} genes added / subtracted vs default segmentation "
         f"(total added {int(genes['n_added'].sum()):,}, "
-        f"subtracted {int(genes['n_subtracted'].sum()):,})",
+        f"subtracted {int(genes['n_subtracted'].sum()):,}; labels: transcripts / gene total)",
         fontsize=11,
     )
     fig.tight_layout()
@@ -773,7 +791,7 @@ def plot_genes_pct_in_cells(genes: pd.DataFrame, report: _Report, min_gene_tx: i
     pct = {c: 100 * g[f"n_{c}"] / g["n_tx"] for c in CELL_CATEGORIES}
     in_cell = sum(pct.values())
     top = in_cell.nlargest(TOP_N_GENES).index
-    fig, ax = plt.subplots(figsize=(7, 0.17 * len(top) + 1.6))
+    fig, ax = plt.subplots(figsize=(8, 0.17 * len(top) + 1.6))
     y = np.arange(len(top))
     left = np.zeros(len(top))
     for c in CELL_CATEGORIES:
@@ -783,10 +801,12 @@ def plot_genes_pct_in_cells(genes: pd.DataFrame, report: _Report, min_gene_tx: i
     ax.set_yticks(y)
     ax.set_yticklabels(top, fontsize=7)
     ax.invert_yaxis()
-    ax.set_xlim(0, 100)
+    n_in_cell = sum(g.loc[top, f"n_{c}"] for c in CELL_CATEGORIES)
+    _bar_count_labels(ax, left, n_in_cell, g.loc[top, "n_tx"], percent_axis=True)
     ax.set_xlabel("% of the gene's transcripts in a cell")
     ax.set_title(
-        f"Top {len(top)} genes by % of transcripts in any cell\n(genes with ≥{min_gene_tx} transcripts)",
+        f"Top {len(top)} genes by % of transcripts in any cell\n"
+        f"(genes with ≥{min_gene_tx} transcripts; labels: in a cell / total)",
         fontsize=11,
         pad=24,
     )
@@ -799,16 +819,23 @@ def plot_genes_pct_in_cells(genes: pd.DataFrame, report: _Report, min_gene_tx: i
 def plot_genes_pct_no_cell(genes: pd.DataFrame, report: _Report, min_gene_tx: int):
     g = genes[genes["n_tx"] >= min_gene_tx]
     pct = (100 * g[f"n_{NO_CELL}"] / g["n_tx"]).nlargest(TOP_N_GENES)
-    fig, ax = plt.subplots(figsize=(7, 0.17 * len(pct) + 1.6))
+    fig, ax = plt.subplots(figsize=(8, 0.17 * len(pct) + 1.6))
     _barh(
         ax,
         pct.index,
         pct.to_numpy(),
         COLORS[NO_CELL],
         "% of the gene's transcripts in no cell",
-        f"Top {len(pct)} genes by % of transcripts in no cell\n(genes with ≥{min_gene_tx} transcripts)",
+        f"Top {len(pct)} genes by % of transcripts in no cell\n"
+        f"(genes with ≥{min_gene_tx} transcripts; labels: in no cell / total)",
     )
-    ax.set_xlim(0, 100)
+    _bar_count_labels(
+        ax,
+        pct.to_numpy(),
+        g.loc[pct.index, f"n_{NO_CELL}"],
+        g.loc[pct.index, "n_tx"],
+        percent_axis=True,
+    )
     report.save(fig, "07_genes_pct_no_cell")
 
 
