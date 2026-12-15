@@ -50,6 +50,9 @@ def trainScript(Map meta, String dataset_args, String process_name) {
     def attn_res = params.attn_resolutions.tokenize(',').collect { v -> v.trim() as int }
     def chan_mult = params.channel_mult.tokenize(',').collect { v -> v.trim() as int }
     def wandb_key = params.wandb_api_key ?: ''
+    // Only rendered when set, so the script text (and the task hash) of existing runs
+    // is unchanged and `-resume` keeps their trained weights.
+    def drop_unknown = params.drop_unknown_genes ? '\n  drop_unknown_genes: true' : ''
     def model_weights = params.model_weights ?: ''
     // Stable, deterministic run id derived from the output dir basename + sample.
     // Must NOT vary between runs: Nextflow folds the resolved script text into the
@@ -90,7 +93,7 @@ data:
   triangle_dirichlet_scale: ${params.triangle_dirichlet_scale}
   max_cell_expansion_factor: ${params.max_cell_expansion_factor}
   max_noise_prob: ${params.max_noise_prob}
-  max_noise_scale: ${params.max_noise_scale}
+  max_noise_scale: ${params.max_noise_scale}${drop_unknown}
 
 model:
   conditioned: nuc

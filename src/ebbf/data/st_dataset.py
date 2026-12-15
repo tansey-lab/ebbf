@@ -483,7 +483,9 @@ def build_stdataset(
 
 
 def build_gene_panel(
-    stdatas: "list[STDataset]", base_panel: np.ndarray | None = None
+    stdatas: "list[STDataset]",
+    base_panel: np.ndarray | None = None,
+    drop_unknown: bool = False,
 ) -> np.ndarray:
     """Gene panel a model is trained on, shared by every training dataset.
 
@@ -492,16 +494,21 @@ def build_gene_panel(
 
     With ``base_panel`` (the panel stored in a checkpoint being resumed), that panel is
     kept as-is: the gene embedding size is fixed, so every training gene must be in it.
+    With ``drop_unknown`` the missing genes are logged instead, and the caller must
+    leave them out of the training data (``get_nuc_dataset(drop_unknown_genes=True)``).
     """
     if base_panel is not None:
         panel = np.asarray(base_panel).astype(str)
         train_genes = set(np.concatenate([s.genes.astype(str) for s in stdatas]).tolist())
         missing = sorted(train_genes - set(panel.tolist()))
         if missing:
-            raise ValueError(
+            msg = (
                 f"{len(missing)} gene(s) in the training data are not in the checkpoint's "
                 f"gene panel ({len(panel)} genes), which cannot grow: {missing[:20]}"
             )
+            if not drop_unknown:
+                raise ValueError(msg + ". Set data.drop_unknown_genes to train without them.")
+            logger.warning("%s. Dropping them from the training data.", msg)
         return panel
     return np.unique(np.concatenate([s.genes.astype(str) for s in stdatas]))
 
@@ -568,15 +575,18 @@ class STDataset:
             return 0.0
         return float(np.sum((b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])))
 
-    def gene_index_map(self, gene_panel: np.ndarray) -> np.ndarray:
-        """Position in ``gene_panel`` of each of this dataset's genes."""
+    def gene_index_map(self, gene_panel: np.ndarray, allow_missing: bool = False) -> np.ndarray:
+        """Position in ``gene_panel`` of each of this dataset's genes.
+
+        Genes not in the panel raise, or map to -1 with ``allow_missing``.
+        """
         panel = np.asarray(gene_panel).astype(str)
         panel_idx = {g: i for i, g in enumerate(panel)}
         genes = self.genes.astype(str)
         missing = [str(g) for g in genes if g not in panel_idx]
-        if missing:
+        if missing and not allow_missing:
             raise ValueError(f"Genes not in panel: {missing[:20]}")
-        return np.array([panel_idx[g] for g in genes], dtype=np.int64)
+        return np.array([panel_idx.get(g, -1) for g in genes], dtype=np.int64)
 
     def get_nuc_dataset(
         self,
@@ -585,28 +595,49 @@ class STDataset:
         dataset_size: int,
         min_nucs: int,
         gene_panel: np.ndarray | None = None,
+        drop_unknown_genes: bool = False,
     ):
         """Training dataset of nuclear patches.
 
         ``gene_panel``: when set, gene columns are remapped into this panel (e.g. the
         union panel shared across several training datasets) instead of ``self.genes``.
+
+        ``drop_unknown_genes``: genes not in ``gene_panel`` are removed from each
+        nucleus's counts (and so from its total) instead of raising.
         """
 
         n_nucs = self.nuc_xy.shape[0]
+        nuc_idx = self.nuc_countmat_nuc_idx
+        counts = self.nuc_countmat_counts
+        nuc_total_tx_counts = self.nuc_total_tx_counts
         if gene_panel is None:
             n_genes = self.genes.shape[0]
             gene_idx = self.nuc_countmat_gene_idx
         else:
             n_genes = len(gene_panel)
-            gene_idx = self.gene_index_map(gene_panel)[
+            gene_idx = self.gene_index_map(gene_panel, allow_missing=drop_unknown_genes)[
                 np.asarray(self.nuc_countmat_gene_idx, dtype=np.int64)
             ]
+            keep = gene_idx >= 0
+            if not keep.all():
+                nuc_idx = np.asarray(nuc_idx)[keep]
+                counts = np.asarray(counts)[keep]
+                gene_idx = gene_idx[keep]
+                nuc_total_tx_counts = np.bincount(nuc_idx, weights=counts, minlength=n_nucs).astype(
+                    np.asarray(self.nuc_total_tx_counts).dtype
+                )
+                old_total = float(np.sum(self.nuc_total_tx_counts))
+                logger.info(
+                    "Dropped %.0f of %.0f nuclear transcripts (%.3f%%) from genes not in "
+                    "the panel; %d nuclei have none left",
+                    old_total - float(counts.sum()),
+                    old_total,
+                    100 * (1 - float(counts.sum()) / max(old_total, 1.0)),
+                    int(np.sum(nuc_total_tx_counts == 0)),
+                )
 
         nuc2genes = csr_array(
-            (
-                self.nuc_countmat_counts,
-                (self.nuc_countmat_nuc_idx, gene_idx),
-            ),
+            (counts, (nuc_idx, gene_idx)),
             shape=(n_nucs, n_genes),
         )
         nuc_total_sums = nuc2genes.sum(axis=1)[:, np.newaxis]
@@ -614,7 +645,7 @@ class STDataset:
 
         dataset = NuclearPatchDataset(
             nuc2xy=self.nuc_xy,
-            nuc2total_gene_count=self.nuc_total_tx_counts,
+            nuc2total_gene_count=nuc_total_tx_counts,
             nuc2gene_probs=nuc2gene_probs,
             nuc2cell_count=self.nuc_cell_counts,
             punch_bounds=self.boxes,

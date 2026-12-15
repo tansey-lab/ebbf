@@ -59,7 +59,7 @@ Choose how software is provided with `-profile`, and combine profiles with comma
 Each sample skips the steps its samplesheet row, or the matching parameter, already provides.
 
 - **`preprocess_dir`** reuses `stdata.npz` and `transcripts.parquet`. Point it at a sample's `results/<sample>/preprocess/` folder from an earlier run.
-- **`model_weights`** skips training and runs inference with the given checkpoint. With `--resume_training true`, training continues from it instead. Checkpoints store the gene panel they were trained on, so weights can be applied to any sample: genes the model never saw are left unassigned, like control probes.
+- **`model_weights`** skips training and runs inference with the given checkpoint. With `--resume_training true`, training continues from it instead. Checkpoints store the gene panel they were trained on, so weights can be applied to any sample: genes the model never saw are left unassigned, like control probes. Fine-tuning keeps the checkpoint's panel too, so it fails if the slide has genes the checkpoint lacks; add `--drop_unknown_genes true` to train without them.
 - **`inference_results`** skips training and inference. The pipeline looks for `part-*.parquet` shards in `<inference_results>/<sample>/` first, then in `<inference_results>/` itself. Preprocessing still runs unless `preprocess_dir` is also given, because post-processing needs its outputs.
 
 ## Joint training
@@ -102,6 +102,7 @@ Each sample moves on to post-processing as soon as its own inference tasks finis
 | `--tissue_boundaries` |         | Shapefile, GeoJSON or GeoParquet of tissue polygons, used for every sample. Without it, each sample's tissue is found by DBSCAN on its nucleus centroids |
 | `--model_weights`     |         | Checkpoint for samples without their own                                                                                                                 |
 | `--resume_training`   | false   | Continue training from `--model_weights` instead of skipping training                                                                                    |
+| `--drop_unknown_genes` | false | With `--resume_training`, train without genes that are not in the checkpoint's gene panel instead of failing |
 | `--joint_training`    | false   | Train one model on every sample in the samplesheet instead of one per sample. See [Joint training](#joint-training)                                      |
 | `--dataset_weighting` | `area`  | With `--joint_training`, how each training patch's sample is chosen: `area`, `nuclei` or `uniform`                                                       |
 | `--preprocess_dir`    |         | Preprocessing outputs for samples without their own                                                                                                      |
